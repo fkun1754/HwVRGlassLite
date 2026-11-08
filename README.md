@@ -43,7 +43,7 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 ## 更新日志
 
-- 1.5.0 添加桌面模式（支持 3DOF）；3D 功能支持；桌面可跟随、可悬停
+- 1.5.0 添加桌面模式（支持 3DOF）；3D 功能支持；桌面可跟随、可悬停；修复 SteamVR 中与华为 VR 官方、NOLO 驱动的冲突
 - 1.4.5 优化与官方助手的共存；优化客户端 UI
 - 1.4.1 适配 SteamVR 亮度控制
 - 1.4.0 增加 SteamVR 原生透视功能
