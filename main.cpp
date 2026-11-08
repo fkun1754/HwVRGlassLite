@@ -31,7 +31,7 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.4.5";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.5.0";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -498,6 +498,15 @@ static void RegisteredDriverDirs(std::vector<std::wstring>& out) {
         pos = q1 + 1;
     }
 }
+// 判断某一行是不是"非本程序"的驱动登记（nolo / 官方华为助手 / huaweiVR）
+static bool IsForeignDriverLine(const std::wstring& line) {
+    std::wstring l;
+    for (size_t i = 0; i < line.size(); i++) l += (wchar_t)towlower(line[i]);
+    return l.find(L"huaweivr") != std::wstring::npos
+        || l.find(L"nolo")     != std::wstring::npos
+        || l.find(L"hwpcvr")   != std::wstring::npos
+        || l.find(L"pcvrassistant") != std::wstring::npos;
+}
 static int RemoveForeignDriverRegs(const std::wstring& keepDir) {
     std::wstring w = ReadOpenVrPathsText();
     if (w.empty()) return 0;
@@ -518,7 +527,7 @@ static int RemoveForeignDriverRegs(const std::wstring& keepDir) {
     for (size_t i = 0; i < lines.size(); i++) {
         const std::wstring& L = lines[i];
         bool isOur = L.find(keepEsc) != std::wstring::npos || L.find(keepDir) != std::wstring::npos;
-        if (L.find(L"huaweiVR") != std::wstring::npos && !isOur) { removed++; continue; }
+        if (!isOur && IsForeignDriverLine(L)) { removed++; continue; }
         keep.push_back(L);
     }
     if (!removed) return 0;
@@ -891,6 +900,13 @@ static void WriteFileUtf8(const std::wstring& path, const std::wstring& text) {
 #define IDC_ADV_LOG    1038
 #define IDC_ADV_DIR    1039
 #define IDC_MAIN_SWITCH 1040
+#define IDC_DESKTOP  1041
+#define IDC_DESKTOP_PANEL 1042
+#define IDC_AUTOSTART_DESK 1043
+#define IDC_AUTOSTART_BOOT 1044
+#define IDC_TRAY_SHOW 1045
+#define IDC_TRAY_EXIT 1046
+#define WM_TRAYICON   (WM_APP + 77)
 #define IDC_THEME_AUTO 1041
 #define IDC_THEME_LIGHT 1042
 #define IDC_THEME_DARK 1043
@@ -899,7 +915,93 @@ static void WriteFileUtf8(const std::wstring& path, const std::wstring& text) {
 
 static HWND g_hStatus = NULL, g_hMsg = NULL, g_hDur = NULL, g_hGap = NULL, g_hHint = NULL;
 static HWND g_hStatusBox = NULL, g_hHapticBox = NULL;
-static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnStop = NULL, g_btnAdv = NULL, g_btnSave = NULL, g_btnChangeLog = NULL;
+static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnAdv = NULL, g_btnSave = NULL, g_btnChangeLog = NULL;
+
+static HWND g_btnDesktop = NULL;
+static HWND g_chkAutoDesk = NULL;
+static HWND g_chkAutoBoot = NULL;
+static bool g_trayAdded = false;
+static bool g_startInTray = false;
+static void TrayAdd(HWND h, bool add) {
+    static NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = h;
+    nid.uID = 1;
+    if (add) {
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
+        if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+        wcscpy(nid.szTip, L"HwVRGlassLite");
+        g_trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    } else if (g_trayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        g_trayAdded = false;
+    }
+}
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static void SetBootAutostart(bool on) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
+    if (on) {
+        // 命令行必须是 "<目录>\\HwVRGlassLite.exe" --tray（目录与文件名之间要有分隔符）
+        std::wstring cmd = L"\"" + ExeDir() + L"\\HwVRGlassLite.exe\" --tray";
+        RegSetValueExW(k, L"HwVRGlassLite", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                       (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteValueW(k, L"HwVRGlassLite");
+    }
+    RegCloseKey(k);
+}
+static bool GetBootAutostart() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
+    bool on = RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    return on;
+}   // 跟随客户端开启桌面模式   // 桌面模式（不启动 SteamVR）
+static HWND g_btnDeskPanel = NULL;  // 桌面模式控制面板
+static std::wstring ClientIni() { return ExeDir() + L"\\HwVRGlassLite.ini"; }
+// 旧版本因为转义写错，把 ini 写到了 <目录名>HwVRGlassLite.ini（没有分隔符）。
+// 启动时把它挪回正确位置，别丢已有的设置。
+static void MigrateLegacyIni() {
+    std::wstring bad  = ExeDir() + L"HwVRGlassLite.ini";
+    std::wstring good = ClientIni();
+    if (!FileExists(good) && FileExists(bad)) CopyFileW(bad.c_str(), good.c_str(), TRUE);
+}
+static bool ProcExists(const wchar_t* name) {
+    HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hs == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe; ZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(hs, &pe)) do {
+        if (!_wcsicmp(pe.szExeFile, name)) { found = true; break; }
+    } while (Process32NextW(hs, &pe));
+    CloseHandle(hs);
+    return found;
+}
+static void KillProcByName(const wchar_t* name) {
+    HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hs == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe; ZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
+    if (Process32FirstW(hs, &pe)) do {
+        if (!_wcsicmp(pe.szExeFile, name)) {
+            HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+            if (hp) { TerminateProcess(hp, 0); CloseHandle(hp); }
+        }
+    } while (Process32NextW(hs, &pe));
+    CloseHandle(hs);
+}
+static bool DeskRunning() { return ProcExists(L"HwVRDesktop.exe"); }
+static void StopDesktop() { KillProcByName(L"HwVRDesktop.exe"); Sleep(400); }
+static void UpdateModeButtons() {
+    bool vr = SteamVrRunning(), desk = DeskRunning();
+    if (g_btnStart)   SetWindowTextW(g_btnStart,   vr ? L"关闭VR" : (desk ? L"切换VR模式" : L"启动VR模式"));
+    if (g_btnDesktop) SetWindowTextW(g_btnDesktop, desk ? L"关闭桌面模式" : (vr ? L"切换桌面模式" : L"启动桌面模式"));
+}
+
 static HWND g_mainSwitch = NULL;
 static HWND g_hRadio[3] = {0};      // 0=透传 1=翻译 2=静音（对应 kModeVal）
 static int  g_themeCfg = 0;         // 0=自动 1=浅色 2=深色
@@ -1013,7 +1115,10 @@ static void LayoutChildren(HWND h) {
     if (g_hStatus)    SetWindowPos(g_hStatus, NULL, pad + 12, pad + 28, W - pad * 2 - 24, statusH - 40, SWP_NOZORDER);
     int ax = pad;
     if (g_btnStart)   { SetWindowPos(g_btnStart, NULL, ax, actionsY, 120, btnH, SWP_NOZORDER); ax += 128; }
-    if (g_btnStop)    { SetWindowPos(g_btnStop, NULL, ax, actionsY, 104, btnH, SWP_NOZORDER); }
+    if (g_btnDesktop) { SetWindowPos(g_btnDesktop, NULL, ax, actionsY, 240, btnH, SWP_NOZORDER); ax += 248; }
+    if (g_chkAutoDesk) SetWindowPos(g_chkAutoDesk, NULL, pad + 280, bottomY + 4, 210, 22, SWP_NOZORDER);
+    if (g_chkAutoBoot) SetWindowPos(g_chkAutoBoot, NULL, pad + 500, bottomY + 4, 270, 22, SWP_NOZORDER);
+    if (g_btnDeskPanel) SetWindowPos(g_btnDeskPanel, NULL, ax, actionsY, 100, btnH, SWP_NOZORDER);
     if (g_hHapticBox) SetWindowPos(g_hHapticBox, NULL, pad, hapticsY, W - pad * 2, hapticsH, SWP_NOZORDER);
     int colW = (W - pad * 2 - 36) / 2;
     for (int i = 0; i < 3; i++) if (g_hRadio[i])
@@ -1162,10 +1267,11 @@ static void SaveHaptic(HWND h) {
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 更新日志（二级页面） =================
-static const wchar_t* kClientVer = L"1.4.5";
+static const wchar_t* kClientVer = L"1.5.0";
 static const wchar_t* kChangelog =
     L"HwVRGlassLite 更新日志\r\n"
     L"\r\n"
+    L"1.5.0  添加桌面模式（支持 3DOF）；3D 功能支持；桌面可跟随、可悬停\r\n"
     L"1.4.5  优化与官方助手的共存；优化客户端 UI\r\n"
     L"1.4.1  适配 SteamVR 亮度控制\r\n"
     L"1.4.0  增加 SteamVR 原生透视功能\r\n"
@@ -1269,6 +1375,7 @@ static LRESULT CALLBACK AdvWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_CLOSE: DestroyWindow(h); return 0;
+
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -1336,6 +1443,10 @@ static void RestorePoseFactory(std::wstring& r) {
         r += L"  已还原创手柄渲染模型（工厂原件）\n";
 }
 
+#include "deskpanel.h"
+#include "hotkeyedit.h"
+#include "hvdisplay.h"      // 桌面模式切换：NVAPI 关直连模式 + 显示就绪检查（复刻官方做法）
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     LRESULT tr = OnThemeMsg(h, m, w, l);
     if (tr != -1) return tr;
@@ -1348,7 +1459,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_hStatus = Mk(h, L"EDIT", L"", WS_BORDER | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
                        0, 0, 10, 10, IDC_STATUS, f);
         g_btnStart   = Mk(h, L"BUTTON", L"启动 VR", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START, f);
-        g_btnStop    = Mk(h, L"BUTTON", L"关闭 VR", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_STOP, f);
+        g_btnDesktop = Mk(h, L"BUTTON", L"桌面模式（不启动 SteamVR）", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DESKTOP, f);
+        g_btnDeskPanel = Mk(h, L"BUTTON", L"控制面板", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DESKTOP_PANEL, f);
+        g_chkAutoDesk = Mk(h, L"BUTTON", L"桌面模式跟随客户端开启", BS_AUTOCHECKBOX, 0, 0, 10, 10, IDC_AUTOSTART_DESK, f);
+        g_chkAutoBoot = Mk(h, L"BUTTON", L"开机自启（最小化到托盘）", BS_AUTOCHECKBOX, 0, 0, 10, 10, IDC_AUTOSTART_BOOT, f);
+        if (GetBootAutostart()) SendMessageW(g_chkAutoBoot, BM_SETCHECK, BST_CHECKED, 0);
+        if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str()))
+            SendMessageW(g_chkAutoDesk, BM_SETCHECK, BST_CHECKED, 0);
         g_hHapticBox = Mk(h, L"BUTTON", L"手柄震动设置", BS_GROUPBOX, 0, 0, 10, 10, 0, NULL);
         const wchar_t* rn[3] = { L"透传（原厂驱动行为）", L"翻译（震动补丁·推荐）", L"静音（完全不震）" };
         for (int i = 0; i < 3; i++)
@@ -1363,6 +1480,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         LayoutChildren(h);
         RefreshStatus();
         SetTimer(h, IDC_TIMER, 3000, NULL);
+        TrayAdd(h, true);            // 托盘图标常驻：关闭窗口也要留在托盘里
         return 0;
     }
     case WM_SIZE:
@@ -1374,24 +1492,122 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         mm->ptMinTrackSize.y = 600;
         return 0;
     }
-    case WM_TIMER: if (w == IDC_TIMER) RefreshStatus(); return 0;
+    case WM_TRAYICON:
+        if (LOWORD(l) == WM_LBUTTONDBLCLK) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
+        else if (LOWORD(l) == WM_RBUTTONUP) {
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, IDC_TRAY_SHOW, L"显示主界面");
+            bool desk = DeskRunning(), vr = SteamVrRunning();
+            {
+                std::wstring st = desk ? L"状态：桌面模式运行中" : (vr ? L"状态：SteamVR 运行中" : L"状态：空闲");
+                AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st.c_str());
+            }
+            AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(m, MF_STRING, IDC_TRAY_EXIT, L"退出");
+            POINT pt; GetCursorPos(&pt);
+            SetForegroundWindow(h);
+            int cmd = (int)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, NULL);
+            DestroyMenu(m);
+            if (cmd == IDC_TRAY_SHOW) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
+            else if (cmd == IDC_TRAY_EXIT) {
+                if (DeskRunning()) StopDesktop();      // 真退出时把桌面模式一起停掉
+                DestroyWindow(h);
+            }
+        }
+        return 0;
+    case WM_TIMER: if (w == IDC_TIMER) {
+        RefreshStatus(); UpdateModeButtons();
+        // 勾选了「跟随客户端开启」且当前什么都没开 → 自动进入桌面模式
+        static bool autoTried = false;
+        if (!autoTried) {
+            autoTried = true;
+            if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str())
+                && !DeskRunning() && !SteamVrRunning()) {
+                PostMessageW(h, WM_COMMAND, IDC_DESKTOP, 0);
+            }
+        }
+        return 0;
+    }
     case WM_COMMAND: {
         int id = LOWORD(w);
         std::wstring msg;
         switch (id) {
         case IDC_REFRESH: RefreshStatus(); SetMsg(L"状态已刷新"); return 0;
-        case IDC_START:
+        case IDC_START: {
+            bool vrR = SteamVrRunning(), deskR = DeskRunning();
+            if (vrR) {
+                std::wstring r;
+                if (KillSteamVr(r)) SetMsg(L"已关闭 SteamVR");
+                else SetMsg(L"部分进程无法结束（权限不足）");
+                Sleep(1200); RefreshStatus(); UpdateModeButtons(); return 0;
+            }
+            if (deskR) StopDesktop();
             if (GetDrvState() != DS_PATCHED) {
                 MessageBoxW(h, L"当前不是补丁模式：请用官方助手启动，或到「高级设置」切换到补丁模式后再启动。",
                             L"HwVRGlassLite", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
-            StartSteamVr(msg); SetMsg(msg); RefreshStatus(); return 0;
+            StartSteamVr(msg); SetMsg(msg); RefreshStatus(); UpdateModeButtons(); return 0;
+        }
         case IDC_STOP: {
             std::wstring r;
             if (!SteamVrRunning()) { SetMsg(L"SteamVR 未在运行"); return 0; }
             if (KillSteamVr(r)) SetMsg(L"已关闭 SteamVR\n" + r); else SetMsg(L"部分进程无法结束（权限不足）：\n" + r);
             Sleep(1200); RefreshStatus(); return 0;
+        }
+        case IDC_AUTOSTART_DESK: {
+            int on = (SendDlgItemMessageW(h, IDC_AUTOSTART_DESK, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            wchar_t b[8]; swprintf(b, 8, L"%d", on);
+            WritePrivateProfileStringW(L"general", L"autostart_desk", b, ClientIni().c_str());
+            SetMsg(on ? L"已开启：客户端启动时自动进入桌面模式" : L"已关闭：不再自动启动桌面模式");
+            return 0;
+        }
+        case IDC_AUTOSTART_BOOT: {
+            bool on = SendDlgItemMessageW(h, IDC_AUTOSTART_BOOT, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            SetBootAutostart(on);
+            SetMsg(on ? L"已开启开机自启（启动后最小化到托盘）" : L"已关闭开机自启");
+            return 0;
+        }
+        case IDC_DESKTOP_PANEL: OpenDesktopPanel(h); return 0;
+        case IDC_DESKTOP: {
+            if (DeskRunning()) { StopDesktop(); SetMsg(L"已关闭桌面模式"); RefreshStatus(); UpdateModeButtons(); return 0; }
+            // 1) 关 SteamVR（VR 直连模式下眼镜屏不在 Windows 里）
+            if (SteamVrRunning()) {
+                std::wstring rr; KillSteamVr(rr);
+                SetMsg(L"正在关闭 SteamVR…"); UpdateWindow(g_hMsg);
+            }
+            // 2) 让眼镜屏回到桌面（NVAPI 释放 NVIDIA 直连模式，官方助手同款）
+            SetMsg(L"正在把眼镜屏切回扩展模式…"); UpdateWindow(g_hMsg);
+            {
+                std::wstring note;
+                if (!HvEnsureGlassesDisplay(note)) {
+                    std::wstring m = L"桌面模式没启动：眼镜屏没有回到 Windows 桌面。\n\n" + note +
+                                     L"\n\n临时办法：拔插一次眼镜的 USB-C 线（或重启眼镜），再点一次「启动桌面模式」。";
+                    MessageBoxW(h, m.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                    SetMsg(L"眼镜屏未就绪，桌面模式未启动（详见 display_switch.log）");
+                    RefreshStatus(); UpdateModeButtons();
+                    return 0;
+                }
+            }
+            std::wstring dir = ExeDir() + L"\\desktop-mode";
+            std::wstring exe = dir + L"\\HwVRDesktop.exe";
+            if (!FileExists(exe)) {
+                std::wstring m = L"未找到桌面模式程序：\n" + exe +
+                                 L"\n\n请把 desktop-mode 文件夹放到程序目录下。";
+                MessageBoxW(h, m.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            // 把本进程 PID 传过去：客户端关闭时桌面模式自动退出
+            wchar_t args[64];
+            swprintf(args, 64, L"--parent %lu", (unsigned long)GetCurrentProcessId());
+            HINSTANCE r = ShellExecuteW(NULL, L"open", exe.c_str(), args, dir.c_str(), SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32) {
+                MessageBoxW(h, L"启动桌面模式失败（可能被安全软件拦截）。", L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+            } else {
+                SetMsg(L"已启动桌面模式：不启动 SteamVR，眼镜显示 Windows 桌面。\n"
+                       L"退出：Ctrl+Alt+Q；热键见 desktop-mode\\使用说明.md");
+            }
+            return 0;
         }
         case IDC_MAIN_SWITCH: SwitchToPatch(msg); SetMsg(msg); RefreshStatus(); return 0;
         case IDC_TOPATCH: SwitchToPatch(msg); SetMsg(msg); RefreshStatus(); return 0;
@@ -1406,8 +1622,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_CLOSE: DestroyWindow(h); return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_CLOSE:
+        // 关闭 = 收进托盘；桌面模式（HwVRDesktop 以 --parent 本进程启动）继续运行。
+        // 真正退出请用托盘右键菜单的「退出」。
+        if (!g_trayAdded) TrayAdd(h, true);
+        ShowWindow(h, SW_HIDE);
+        SetMsg(L"已收进托盘（桌面模式继续运行；右键托盘图标可退出）");
+        return 0;
+    case WM_DESTROY: TrayAdd(h, false); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -1528,10 +1750,47 @@ static int RunCli(int argc, wchar_t** argv) {
         std::wstring m; StartSteamVr(m); result = m + L"\r\n";
     } else if (cmd == L"--stop-vr") {
         std::wstring r; bool ok = KillSteamVr(r); result = (ok ? L"已关闭 SteamVR\r\n" : L"部分未能关闭\r\n") + r;
+    } else if (cmd == L"--autostart") {
+        bool on = !(argc > 2 && _wcsicmp(argv[2], L"off") == 0);
+        SetBootAutostart(on);
+        result = on ? L"已开启开机自启\r\n" : L"已关闭开机自启\r\n";
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+            wchar_t buf[1024] = { 0 }; DWORD sz = sizeof(buf);
+            if (RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, (BYTE*)buf, &sz) == ERROR_SUCCESS)
+                result += L"注册表 Run 值: " + std::wstring(buf) + L"\r\n";
+            else result += L"注册表 Run 值: （无此项）\r\n";
+            RegCloseKey(k);
+        }
     } else if (cmd == L"--to-patch") {
         std::wstring m; SwitchToPatch(m); result = m + L"\r\n";
     } else if (cmd == L"--to-factory") {
         std::wstring m; SwitchToFactory(m); result = m + L"\r\n";
+    } else if (cmd == L"--to-desktop") {
+        // 切桌面模式：关 SteamVR → NVAPI 释放直连模式 → 等眼镜屏回到桌面 → 起渲染器
+        if (SteamVrRunning()) { std::wstring r; KillSteamVr(r); result += L"已请求关闭 SteamVR\r\n"; }
+        std::wstring note;
+        bool okDisp = HvEnsureGlassesDisplay(note);
+        result += okDisp ? L"眼镜屏：已回到桌面（3200x1600）\r\n" : (L"眼镜屏：未就绪 —— " + note + L"\r\n");
+        if (!okDisp) {
+            result += L"提示：拔插一次眼镜的 USB-C 线（或重启眼镜）后重试\r\n";
+        } else {
+            if (!DeskRunning()) {
+                std::wstring dir = ExeDir() + L"\\desktop-mode";
+                std::wstring exe = dir + L"\\HwVRDesktop.exe";
+                if (!FileExists(exe)) {
+                    result += L"未找到 " + exe + L"\r\n";
+                } else {
+                    // CLI 进程马上退出，不能把 --parent 指给它，否则渲染器会立刻跟着退出
+                    HINSTANCE hr = ShellExecuteW(NULL, L"open", exe.c_str(), L"", dir.c_str(), SW_SHOWNORMAL);
+                    result += ((INT_PTR)hr > 32) ? L"已启动桌面模式渲染器\r\n" : L"启动桌面模式渲染器失败\r\n";
+                }
+            } else result += L"桌面模式已在运行\r\n";
+        }
+    } else if (cmd == L"--to-vr") {
+        // 切回 VR：先退桌面模式渲染器，再起 SteamVR（驱动会重新接管面板）
+        if (DeskRunning()) { StopDesktop(); result += L"已关闭桌面模式\r\n"; }
+        std::wstring m; StartSteamVr(m); result += m + L"\r\n";
     } else if (cmd == L"--register") {
         std::wstring m; RegisterDriver(false, m); result = m;
     } else if (cmd == L"--unregister") {
@@ -1584,7 +1843,9 @@ static int RunCli(int argc, wchar_t** argv) {
                  L"  --dimmer                     常驻调光器（跟 SteamVR 亮度滑条，一般由驱动自动拉起）\r\n"
                  L"  --disable-assistant [off]    禁用（改名）/ 恢复 原版华为助手\r\n"
                  L"  --haptic mode=2 dur=40 gap=120 inten=10   写震动参数\r\n"
-                 L"  --verify                     显示 DLL 哈希校验信息\r\n"
+                 L"  --to-desktop / --to-vr        切到桌面模式 / 切回 VR 模式\r\n"
+    L"  --autostart [off]            开启 / 关闭开机自启（--tray 进托盘）\r\n"
+    L"  --verify                     显示 DLL 哈希校验信息\r\n"
                  L"  --daemon [--no-block]        常驻后台（禁用助手，状态每 5 秒写 cli_output.txt）\r\n"
                  L"（双击不带参数 = 打开窗口界面）\r\n";
     }
@@ -1596,9 +1857,14 @@ static int RunCli(int argc, wchar_t** argv) {
 
 // ---------------------------------------------------------------- 入口
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
+    MigrateLegacyIni();
+    for (int i = 1; i < __argc; i++)
+        if (!_wcsicmp(__wargv[i], L"--tray")) g_startInTray = true;
+
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool noElev = (argc == 2 && _wcsicmp(argv[1], L"--no-elevate") == 0);
+    bool trayFlag = (argc == 2 && _wcsicmp(argv[1], L"--tray") == 0);
     // --dimmer：常驻调光器（不弹窗、不提权），由驱动在 SteamVR 起来时自动拉起
     if (argc > 1 && _wcsicmp(argv[1], L"--dimmer") == 0) {
         int rc = RunDimmer();
@@ -1606,14 +1872,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
         return rc;
     }
     // 双击启动（无参数）时先请求管理员权限：UAC 弹窗点一次“是”，之后关 SteamVR/切驱动才生效
-    if (argc == 1 && !IsElevated()) {
+    if ((argc == 1 || trayFlag) && !IsElevated()) {
         wchar_t self[MAX_PATH] = { 0 };
         GetModuleFileNameW(NULL, self, MAX_PATH);
         SHELLEXECUTEINFOW sei; ZeroMemory(&sei, sizeof(sei)); sei.cbSize = sizeof(sei);
         sei.lpVerb = L"runas"; sei.lpFile = self; sei.nShow = SW_SHOWNORMAL;
+        if (trayFlag) sei.lpParameters = L"--tray";
         if (ShellExecuteExW(&sei)) { LocalFree(argv); return 0; }   // 提权后的新实例接管
     }
-    if (argc > 1 && !noElev) {
+    if (argc > 1 && !noElev && !trayFlag) {
         // --register / --unregister 需要管理员（写 SteamVR 登记表 / 系统位置）；没提权就自己提一次
         if ((_wcsicmp(argv[1], L"--register") == 0 || _wcsicmp(argv[1], L"--unregister") == 0) && !IsElevated()) {
             wchar_t self[MAX_PATH] = { 0 };
@@ -1656,8 +1923,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
                              CW_USEDEFAULT, CW_USEDEFAULT, 780, 640, NULL, NULL, hInst, NULL);
     if (!h) return 1;
     CenterWindow(h);
-    ShowWindow(h, SW_SHOW);
-    UpdateWindow(h);
+    if (g_startInTray) {
+        // 开机自启：不弹窗，直接留在托盘（托盘图标在 WM_CREATE 里已挂上）
+        SetMsg(L"已随开机启动，收在托盘；双击托盘图标打开界面");
+    } else {
+        ShowWindow(h, SW_SHOW);
+        UpdateWindow(h);
+    }
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return (int)msg.wParam;
