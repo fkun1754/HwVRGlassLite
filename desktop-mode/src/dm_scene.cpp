@@ -197,9 +197,19 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
 static void ScreenPointLocal(float tX, float tY, const DmSettings& st, float aspect, Vec3* out) {
     double d = st.distance > 0.05 ? st.distance : 0.05;
     // 屏的"世界尺寸"固定（不随距离变化）：越远看起来越小，符合正常透视
+    // 严格按当前采集屏幕分辨率宽高比（aspect = w/h）建网；竖屏（aspect < 1）以长边为基准，
+    // 避免竖屏高度被拉得过大，且横/竖屏始终保持与物理分辨率完全一致的比例。
     const double kRefDist = 2.0;
-    double halfW = kRefDist * tan((double)st.fovBaseDeg * 3.14159265358979 / 360.0) * st.scale;
-    double halfH = halfW / (aspect > 0.01 ? aspect : 1.0);
+    double a = (aspect > 0.01) ? (double)aspect : 1.0;
+    double base = kRefDist * tan((double)st.fovBaseDeg * 3.14159265358979 / 360.0) * st.scale;
+    double halfW, halfH;
+    if (a >= 1.0) {
+        halfW = base;
+        halfH = base / a;
+    } else {
+        halfH = base;
+        halfW = base * a;
+    }
     // 平面屏：x/y 线性分布
     double x = halfW * tX;
     double y = halfH * tY;

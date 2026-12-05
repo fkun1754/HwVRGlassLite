@@ -31,7 +31,7 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.5.0";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.5.3";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -1267,10 +1267,20 @@ static void SaveHaptic(HWND h) {
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 更新日志（二级页面） =================
-static const wchar_t* kClientVer = L"1.5.0";
+static const wchar_t* kClientVer = L"1.5.3";
 static const wchar_t* kChangelog =
     L"HwVRGlassLite 更新日志\r\n"
     L"\r\n"
+    L"1.5.3  桌面模式适配 6DoF 套件双目摄像头透视（复用官方双目标定与鱼眼立体校正）\r\n"
+    L"       GPU 实时鱼眼去畸变、IPD 眼位重投影、平滑 AGC 与 3DoF ATW 稳像\r\n"
+    L"       控制面板背景新增「双目摄像头透视」，支持 Ctrl+Alt+P 快捷键一键开关\r\n"
+    L"       控制面板「快速摇头触发重置」改为「快速点头触发重置」并适配点头动作检测\r\n"
+    L"1.5.2  修复 WCG/HDR 显示器采集到线性浮点格式（fmt=10）导致桌面发黑/色偏的问题\r\n"
+    L"       优化屏幕采集同步与帧排队延迟（跳过纯鼠标帧、限制 GPU 最大排队帧数）\r\n"
+    L"       修复修改其它设置时误触发采集重建导致的画面卡顿与闪烁\r\n"
+    L"1.5.1  修复桌面模式纯黑背景无效的问题\r\n"
+    L"       新增多屏投影管理（控制面板下拉选择 + Ctrl+Alt+N 快捷键切换）\r\n"
+    L"       自动过滤眼镜自身屏幕，投影画面严格按目标屏幕真实分辨率比例显示\r\n"
     L"1.5.0  添加桌面模式（支持 3DOF）；3D 功能支持；桌面可跟随、可悬停\r\n"
     L"       修复 SteamVR 中与华为 VR 官方、NOLO 驱动的冲突\r\n"
     L"1.4.5  优化与官方助手的共存；优化客户端 UI\r\n"

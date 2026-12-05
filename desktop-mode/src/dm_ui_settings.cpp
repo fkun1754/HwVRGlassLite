@@ -43,9 +43,10 @@ static void BuildFields(DmSettings* s) {
     F(L"平滑 tau (s)", &s->tau, 0.05f, 3.0f);
     F(L"最大角速度 (°/s)", &s->maxFollowDegPerSec, 10.0f, 720.0f);
     F(L"俯仰跟随系数", &s->pitchFollow, 0.0f, 1.0f);
-    I(L"背景模式 0环境/1透视", &s->bgMode, 0, 1);
+    I(L"背景模式 0全景/1天空/2纯黑/3透视", &s->bgMode, 0, 3);
     I(L"虚拟环境 0渐变/1天空/2全景", &s->venvMode, 0, 2);
     F(L"背景亮度", &s->bgBrightness, 0.2f, 2.0f);
+    B(L"透视左右镜像 pt_mirror", &s->passthroughMirror);
     I(L"SBS 3D 0关/1半宽/2全宽/3上下", &s->sbsMode, 0, 3);
     B(L"交换左右眼", &s->swapEyes);
     F(L"立体视差 parallax", &s->parallax, -0.05f, 0.05f);

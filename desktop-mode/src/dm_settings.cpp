@@ -5,6 +5,8 @@
 
 // ---------------- INI 路径 ----------------
 std::wstring DmIniPath() {
+    static std::wstring cached;
+    if (!cached.empty()) return cached;
     wchar_t exe[MAX_PATH] = {0};
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wchar_t* slash = wcsrchr(exe, L'\\');
@@ -13,16 +15,20 @@ std::wstring DmIniPath() {
     std::wstring beside = dir + L"desktop_mode.ini";
 
     // 安装到不可写目录（如 Program Files）时，配置改放 %LOCALAPPDATA%\HwVRGlassLite
-    HANDLE h = CreateFileW(beside.c_str(), GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); return beside; }
+    HANDLE h = CreateFileW(beside.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); cached = beside; return cached; }
 
     wchar_t lad[MAX_PATH] = {0};
     if (GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH) > 0) {
         std::wstring d = std::wstring(lad) + L"\\HwVRGlassLite";
         CreateDirectoryW(d.c_str(), NULL);
-        return d + L"\\desktop_mode.ini";
+        cached = d + L"\\desktop_mode.ini";
+        return cached;
     }
-    return beside;
+    cached = beside;
+    return cached;
 }
 
 // ---------------- 动作表 ----------------
@@ -53,7 +59,9 @@ static const DmActionInfo g_actions[DM_A_COUNT] = {
     { L"lens_out",      L"畸变 放",           1 },
     { L"zerodof",       L"0DOF 开关",         0 },
     { L"autocal",       L"自动标定偏航轴",    0 },
-    { L"exit",          L"退出程序",          0 },
+    { L"monitor_cycle",      L"切换投影屏幕",      0 },
+    { L"toggle_passthrough", L"透视模式开关",      0 },
+    { L"exit",               L"退出程序",          0 },
 };
 
 const DmActionInfo* DmActionTable() { return g_actions; }
@@ -254,18 +262,20 @@ std::wstring DmHotkeyDisplay(const DmHotkey& hk) {
 void DmSettingsDefault(DmSettings* s) {
     memset(s, 0, sizeof(*s));
 
-    s->version = 1;
+    s->version = 2;
     s->enabled = 1;
 
     // [display]
     s->monitorIndex = 0;
+    s->monitorDevice[0] = 0;
+    s->distance = 2.0f;
     s->scale = 4.29f;              // 桌面铺满视野（官方：整块面板 = 整个桌面）
     s->curvature = 0.0f;
     s->opacity = 1.0f;
     s->tiltDeg = 0.0f;
     s->keepLevel = 1;
     s->fovBaseDeg = 50.0f;
-    s->screenAspect = 1.0f;        // 官方 m_fAspect = 1.0（拉到正方形）
+    s->screenAspect = 0.0f;        // 0 = 自动跟随当前采集屏幕的真实分辨率宽高比
     s->ipdMm = 40.0f;
     s->fovTanX = 1.0f;             // 90°
     s->fovTanY = 1.0f;
@@ -324,6 +334,7 @@ void DmSettingsDefault(DmSettings* s) {
     s->panoPath[0] = 0;
     s->bgBrightness = 1.0f;
     s->passthroughMirror = 0;
+    s->passthroughScale = 1.0f;
 
     // [s3d]
     s->sbsMode = 0;              // 默认 2D：两眼显示同一幅桌面
@@ -383,6 +394,8 @@ void DmSettingsDefault(DmSettings* s) {
         { L"ctrl+alt+m" }, { L"ctrl+alt+k" }, { L"ctrl+alt+shift+k" },
         { L"ctrl+alt+0" },
         { L"ctrl+alt+a" },
+        { L"ctrl+alt+n" },
+        { L"ctrl+alt+p" },
         { L"ctrl+alt+q" },
     };
     for (int i = 0; i < DM_A_COUNT; i++) DmHotkeyParse(def[i].text, &s->hk[i]);
@@ -413,6 +426,8 @@ void DmSettingsClamp(DmSettings* s) {
     if (s->pitchFollow > 1.0f) s->pitchFollow = 1.0f;
     if (s->bgBrightness < 0.2f) s->bgBrightness = 0.2f;
     if (s->bgBrightness > 2.0f) s->bgBrightness = 2.0f;
+    if (s->passthroughScale < 0.5f) s->passthroughScale = 0.5f;
+    if (s->passthroughScale > 2.0f) s->passthroughScale = 2.0f;
     if (s->fovTanX < 0.05f) s->fovTanX = 0.05f;
     if (s->fovTanY < 0.05f) s->fovTanY = 0.05f;
     if (s->lensSupersample != 2) s->lensSupersample = 1;
@@ -426,10 +441,16 @@ bool DmSettingsLoad(DmSettings* s) {
     std::wstring ini = DmIniPath();
     DmSettingsDefault(s);
 
-    s->version = DmReadInt(L"general", L"version", s->version, ini);
+    int fileVer = DmReadInt(L"general", L"version", 1, ini);
+    s->version = 2;
     s->enabled = DmReadInt(L"general", L"enabled", s->enabled, ini);
 
     s->monitorIndex = DmReadInt(L"display", L"monitor", s->monitorIndex, ini);
+    {
+        std::wstring dev = DmReadStr(L"display", L"monitor_device", L"", ini);
+        wcsncpy(s->monitorDevice, dev.c_str(), 63);
+        s->monitorDevice[63] = 0;
+    }
     s->distance = DmReadFloat(L"display", L"distance", s->distance, ini);
     s->scale = DmReadFloat(L"display", L"scale", s->scale, ini);
     s->curvature = DmReadFloat(L"display", L"curvature", s->curvature, ini);
@@ -438,6 +459,8 @@ bool DmSettingsLoad(DmSettings* s) {
     s->keepLevel = DmReadInt(L"display", L"keep_level", s->keepLevel, ini);
     s->fovBaseDeg = DmReadFloat(L"display", L"fov_base", s->fovBaseDeg, ini);
     s->screenAspect = DmReadFloat(L"display", L"aspect", s->screenAspect, ini);
+    // 旧版（v1）默认写了 aspect=1.0（强制正方形），升级到 v2 自动切回 0（按实际屏幕分辨率比例）
+    if (fileVer < 2 && s->screenAspect > 0.95f && s->screenAspect < 1.05f) s->screenAspect = 0.0f;
     s->ipdMm = DmReadFloat(L"display", L"ipd", s->ipdMm, ini);
     s->fovTanX = DmReadFloat(L"display", L"fov_tan_x", s->fovTanX, ini);
     s->fovTanY = DmReadFloat(L"display", L"fov_tan_y", s->fovTanY, ini);
@@ -505,6 +528,7 @@ bool DmSettingsLoad(DmSettings* s) {
     }
     s->bgBrightness = DmReadFloat(L"background", L"brightness", s->bgBrightness, ini);
     s->passthroughMirror = DmReadInt(L"background", L"pt_mirror", s->passthroughMirror, ini);
+    s->passthroughScale = DmReadFloat(L"background", L"pt_scale", s->passthroughScale, ini);
 
     // [s3d]
     s->sbsMode = DmReadInt(L"s3d", L"mode", s->sbsMode, ini);
@@ -582,6 +606,7 @@ bool DmSettingsSave(const DmSettings* s) {
     DmWriteInt(L"general", L"enabled", s->enabled, ini);
 
     DmWriteInt(L"display", L"monitor", s->monitorIndex, ini);
+    DmWriteStr(L"display", L"monitor_device", std::wstring(s->monitorDevice), ini);
     DmWriteFloat(L"display", L"distance", s->distance, ini);
     DmWriteFloat(L"display", L"scale", s->scale, ini);
     DmWriteFloat(L"display", L"curvature", s->curvature, ini);
@@ -652,6 +677,7 @@ bool DmSettingsSave(const DmSettings* s) {
     DmWriteStr(L"background", L"panorama", std::wstring(s->panoPath), ini);
     DmWriteFloat(L"background", L"brightness", s->bgBrightness, ini);
     DmWriteInt(L"background", L"pt_mirror", s->passthroughMirror, ini);
+    DmWriteFloat(L"background", L"pt_scale", s->passthroughScale, ini);
 
     DmWriteInt(L"s3d", L"mode", s->sbsMode, ini);
     DmWriteInt(L"s3d", L"swap_eyes", s->swapEyes, ini);

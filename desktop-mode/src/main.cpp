@@ -25,6 +25,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include "dm_output.h"
+#include "dm_cam.h"
 
 static const float kPi = 3.14159265358979f;
 static bool g_oeResetReq = false;      // 姿态归零时同步复位 1€ 滤波器
@@ -39,6 +40,11 @@ static DmHud      g_hud;
 static DmToast    g_toast;
 static DmImu      g_imu;
 static DmOutput   g_out;
+static DmCam      g_cam;
+static int        g_prevBgMode   = 1;
+static int        g_prevVenvMode = 1;
+static ULONGLONG  g_camStartTick = 0;
+static bool       g_camErrToasted = false;
 
 static bool  g_quit = false;
 static DmHmdPose g_hmdPose;
@@ -105,6 +111,7 @@ static void SaveNow() {
 }
 
 static void ReloadPanorama();
+static void SyncPassthroughCam();
 
 // ---------------------------------------------------------------- 动作
 static void OpenSettingsWindow();
@@ -214,15 +221,32 @@ static void FireAction(int a, bool fast) {
         else { g_screenHidden = false; ToastShow(L"桌面已显示"); }
         break;
     case DM_A_BG_CYCLE:
-        if (g_st.bgMode == 1) { g_st.bgMode = 0; g_st.venvMode = 0; }
-        else if (g_st.venvMode < 2) g_st.venvMode++;
-        else { g_st.bgMode = 0; g_st.venvMode = 1; }
-        {
-            const wchar_t* nm[3] = { L"纯色渐变", L"程序化天空", L"全景图" };
-            ToastShow(g_st.bgMode == 1 ? L"背景：摄像头透视" : Fmt(L"背景：%ls", nm[g_st.venvMode]));
+        if (g_st.bgMode == 0 && g_st.venvMode == 0) {
+            g_st.bgMode = 1;
+            ToastShow(L"背景：程序化天空");
+        } else if (g_st.bgMode == 1) {
+            if (g_st.panoPath[0]) {
+                g_st.bgMode = 0; g_st.venvMode = 2;
+                ToastShow(L"背景：全景图");
+            } else {
+                g_st.bgMode = 2;
+                ToastShow(L"背景：纯黑背景");
+            }
+        } else if (g_st.bgMode == 0 && g_st.venvMode >= 2) {
+            g_st.bgMode = 2;
+            ToastShow(L"背景：纯黑背景");
+        } else if (g_st.bgMode == 2) {
+            g_prevBgMode = 2; g_prevVenvMode = g_st.venvMode;
+            g_st.bgMode = 3;
+            ToastShow(L"背景：摄像头透视（双目）");
+        } else {
+            g_st.bgMode = 0; g_st.venvMode = 0;
+            ToastShow(L"背景：纯色渐变");
         }
         ReloadPanorama();
+        SyncPassthroughCam();
         MarkDirty();
+        SaveNow();
         break;
     case DM_A_ZERODOF:      // 窗口锁定跟随（3DOF 基底 + 窗口延迟跟头）
         g_st.followMode = g_st.followMode ? 0 : 1;
@@ -274,6 +298,56 @@ static void FireAction(int a, bool fast) {
         ToastShow(L"自动标定：6 秒内请左右转头");
         break;
     }
+    case DM_A_MONITOR_CYCLE: {
+        auto mons = DmEnumMonitors(g_out.deviceName);
+        if (mons.empty()) {
+            ToastShow(L"未检测到可投影的显示器");
+            break;
+        }
+        int cur = -1;
+        for (size_t i = 0; i < mons.size(); i++) {
+            if (!g_cap.device.empty() && _wcsicmp(mons[i].device.c_str(), g_cap.device.c_str()) == 0) {
+                cur = (int)i; break;
+            }
+        }
+        if (cur < 0) cur = (g_st.monitorIndex >= 0 && g_st.monitorIndex < (int)mons.size()) ? g_st.monitorIndex : 0;
+        if (mons.size() == 1) {
+            ToastShow(Fmt(L"仅 1 块可用屏幕：%ux%u", mons[0].w, mons[0].h));
+            break;
+        }
+        int next = (cur + 1) % (int)mons.size();
+        std::string capErr;
+        if (g_cap.Start(g_gfx.dev, g_gfx.ctx, next, mons[next].device, g_out.deviceName, &capErr)) {
+            g_st.monitorIndex = g_cap.index;
+            wcsncpy(g_st.monitorDevice, g_cap.device.c_str(), 63);
+            g_st.monitorDevice[63] = 0;
+            std::wstring label = mons[next].primary ? L"主屏" : (mons[next].name.empty() ? L"副屏" : mons[next].name);
+            ToastShow(Fmt(L"屏幕 %d/%d（%ls）%ux%u", next + 1, (int)mons.size(), label.c_str(), mons[next].w, mons[next].h), 2200);
+            MarkDirty();
+            SaveNow();
+        } else {
+            DmLog("快捷键切换屏幕失败：%s", capErr.c_str());
+            ToastShow(L"切换屏幕失败，详见日志", 2200);
+        }
+        break;
+    }
+    case DM_A_TOGGLE_PASSTHROUGH:
+        if (g_st.bgMode != 3) {
+            g_prevBgMode = g_st.bgMode;
+            g_prevVenvMode = g_st.venvMode;
+            g_st.bgMode = 3;
+            SyncPassthroughCam();
+            ToastShow(L"透视模式：开启（双目摄像头）", 2000);
+        } else {
+            g_st.bgMode = (g_prevBgMode == 3) ? 1 : g_prevBgMode;
+            g_st.venvMode = g_prevVenvMode;
+            SyncPassthroughCam();
+            ReloadPanorama();
+            ToastShow(L"透视模式：关闭", 1800);
+        }
+        MarkDirty();
+        SaveNow();
+        break;
     case DM_A_REZERO:
         g_imu.RequestRecalibrate();
         { extern volatile LONG g_poseZeroReq; g_poseZeroReq = 1; }
@@ -288,8 +362,26 @@ static void FireAction(int a, bool fast) {
     }
 }
 
-// ---------------------------------------------------------------- 全景图
+// ---------------------------------------------------------------- 全景图与透视摄像头
+static void SyncPassthroughCam() {
+    if (g_st.bgMode == 3) {
+        if (!g_cam.started) {
+            g_camStartTick = GetTickCount64();
+            g_camErrToasted = false;
+            g_cam.Start();
+        }
+    } else {
+        if (g_cam.started) {
+            g_cam.Stop();
+            g_cam.ReleaseGpu();
+        }
+        g_camErrToasted = false;
+    }
+}
+
 static void ReloadPanorama() {
+    if (g_st.bgMode == 2 || g_st.bgMode == 3) return;
+    if (g_st.bgMode == 0 && g_st.venvMode == 3 && wcsstr(g_st.panoPath, L"black360") != NULL) return;
     std::wstring want;
     if (g_st.bgMode == 0 && g_st.venvMode == 3)
         want = L"C:/Program/HwPCVR Assistant/pcCastScreen/Texture/skybox1.dds";
@@ -308,15 +400,21 @@ static void ReloadPanorama() {
 
 // ---------------------------------------------------------------- 设置热重载
 static void CheckSettingsFile() {
+    if (GetTickCount64() < g_ignoreReloadUntil) return;
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(DmIniPath().c_str(), GetFileExInfoStandard, &fa)) return;
     if (CompareFileTime(&fa.ftLastWriteTime, &g_iniStamp) == 0) return;
     g_iniStamp = fa.ftLastWriteTime;
-    if (GetTickCount64() < g_ignoreReloadUntil) return;
 
     DmSettings ns;
     DmSettingsLoad(&ns);
-    bool monChanged = (ns.monitorIndex != g_st.monitorIndex);
+    bool monChanged = false;
+    if (ns.monitorDevice[0]) {
+        monChanged = (_wcsicmp(ns.monitorDevice, g_cap.device.c_str()) != 0);
+    } else {
+        monChanged = (ns.monitorIndex != g_cap.index);
+    }
+    bool hkChanged = (memcmp(ns.hk, g_st.hk, sizeof(g_st.hk)) != 0);
     bool panoChanged = (wcscmp(ns.panoPath, g_st.panoPath) != 0) || ns.venvMode != g_st.venvMode || ns.bgMode != g_st.bgMode;
     bool fovChanged = (ns.fovTanX != g_st.fovTanX) || (ns.ipdMm != g_st.ipdMm);
     bool modeChanged = (ns.followMode != g_st.followMode);
@@ -324,10 +422,31 @@ static void CheckSettingsFile() {
     g_st = ns;
     g_st.opacity = g_screenHidden ? g_savedOpacity : g_st.opacity;
 
-    int fail[32], nf = 0;
-    g_hk.Install(g_st, fail, &nf);
-    if (monChanged && g_gfx.dev) g_cap.Start(g_gfx.dev, g_gfx.ctx, g_st.monitorIndex, NULL);
-    if (panoChanged) { g_panoLoaded.clear(); ReloadPanorama(); }
+    if (hkChanged) {
+        int fail[32], nf = 0;
+        g_hk.Install(g_st, fail, &nf);
+    }
+    if (monChanged && g_gfx.dev) {
+        std::string capErr;
+        if (g_cap.Start(g_gfx.dev, g_gfx.ctx, g_st.monitorIndex, g_st.monitorDevice, g_out.deviceName, &capErr)) {
+            g_st.monitorIndex = g_cap.index;
+            wcsncpy(g_st.monitorDevice, g_cap.device.c_str(), 63);
+            g_st.monitorDevice[63] = 0;
+        } else {
+            DmLog("重载切换屏幕失败：%s", capErr.c_str());
+        }
+    } else if (!g_cap.device.empty()) {
+        // 保持内存里的设备名与当前采集一致，避免下次重载误判为切换屏幕
+        g_st.monitorIndex = g_cap.index;
+        wcsncpy(g_st.monitorDevice, g_cap.device.c_str(), 63);
+        g_st.monitorDevice[63] = 0;
+    }
+    if (panoChanged) {
+        if (g_st.bgMode != 3) { g_prevBgMode = g_st.bgMode; g_prevVenvMode = g_st.venvMode; }
+        g_panoLoaded.clear();
+        ReloadPanorama();
+        SyncPassthroughCam();
+    }
     if (imuChanged) { g_imu.gyroScale = g_st.gyroScale; g_imu.accelScale = g_st.accelScale; g_imu.mapMode = g_st.imuMap; }
     if (modeChanged) g_scene.ToggleMode(g_headPos, g_headRot, g_st);
     // 仅改参数时不要动窗口位姿（否则每次改设置画面都会"跳一下"，看着像自动归零）
@@ -570,7 +689,16 @@ static void BuildHudData(DmHudData* d) {
     d->panel.push_back(Fmt(L"内存 %.0f%%    %.1f / %.1f GB", g_mMemPct, g_mMemUsedGB, g_mMemTotalGB));
     d->panel.push_back(Fmt(L"磁盘 %.0f%%    %lc:", g_mDiskPct, g_mDiskDrv ? g_mDiskDrv : L'-'));
     d->panel.push_back(Fmt(L"渲染延迟 %.1f ms", g_frameMs));
-    d->panel.push_back(Fmt(L"3D 模式：%ls", s3d));
+    uint32_t hudCapW = g_cap.w ? g_cap.w : g_cap.monW;
+    uint32_t hudCapH = g_cap.h ? g_cap.h : g_cap.monH;
+    int hudMonIdx = (g_cap.index >= 0) ? (g_cap.index + 1) : 1;
+    int hudMonCnt = (g_cap.monitorCount > 0) ? g_cap.monitorCount : 1;
+    if (g_st.bgMode == 3) {
+        std::wstring pt = g_cam.HasFrame() ? Fmt(L"透视 %.0ffps", g_cam.camFps) : L"透视 连接中";
+        d->panel.push_back(Fmt(L"3D：%ls    屏 %d/%d    %ls", s3d, hudMonIdx, hudMonCnt, pt.c_str()));
+    } else {
+        d->panel.push_back(Fmt(L"3D：%ls    屏 %d/%d (%ux%u)", s3d, hudMonIdx, hudMonCnt, hudCapW, hudCapH));
+    }
     d->toast = L"";
 }
 
@@ -656,13 +784,15 @@ static void RenderFrame(double dt) {
         DmLog("渲染分辨率：面板 %ux%u，每眼渲染 %ux%u（%.2f×，超采样后缩到面板）",
               panelW, panelH, eyeW, eyeH, ssF);
 
-    float aspect = (g_cap.w && g_cap.h) ? (float)g_cap.w / (float)g_cap.h : 1.6f;
+    uint32_t capW = g_cap.w ? g_cap.w : g_cap.monW;
+    uint32_t capH = g_cap.h ? g_cap.h : g_cap.monH;
+    float aspect = (capW && capH) ? (float)capW / (float)capH : (16.0f / 9.0f);
     // 屏幕形状只由桌面自身比例决定：切换 SBS/3D 模式不改变屏幕尺寸与朝向
     float uiAspect = aspect;
 
     std::vector<DmVert> screenMesh;
     DmPose shown = g_scene.shown;
-    float screenAspect = (g_st.screenAspect > 0.05f) ? g_st.screenAspect : aspect;   // 官方 m_fAspect = 1.0
+    float screenAspect = (g_st.screenAspect > 0.05f) ? g_st.screenAspect : aspect;
     // 全宽 SBS（FSBS）：半幅源的宽高比是原来的 1/2 → 屏幕按 A/2 建（同宽、双高），
     // 这样半幅画面既不裁切也不拉伸，整体视觉尺寸翻倍
     DmBuildScreenMesh(g_st, shown, g_st.sbsMode == 2 ? screenAspect * 0.5f : screenAspect, &screenMesh);
@@ -725,8 +855,9 @@ static void RenderFrame(double dt) {
             if (absXt < 1e8f) hudTopCenter = wt;
         }
 
-        // 桌面窗口占的视角很大，HUD 做成窗口宽度的 40%，居中挂在窗口下沿
-        hudW = scrHalfW * 2.0f * 0.40f;
+        // 桌面窗口占的视角很大，HUD 做成窗口宽度的 40%，居中挂在窗口下沿（竖屏保底可读宽度）
+        float refHalfW = (scrHalfW >= scrHalfH * 0.8f) ? scrHalfW : (scrHalfH * 0.8f);
+        hudW = refHalfW * 2.0f * 0.40f;
         hudH = hudW * (float)g_hud.h / (float)g_hud.w;
 
         // 固定向内倾斜（绕铰链轴、法线向上翘）→ 面板朝视野中心/用户，位置仍固定在窗口下沿
@@ -817,19 +948,56 @@ static void RenderFrame(double dt) {
         Vec3 right = XformDir(rotE, Vec3(1, 0, 0));
         Vec3 up    = XformDir(rotE, Vec3(0, 1, 0));
         Vec3 fwd   = XformDir(rotE, Vec3(0, 0, -1));
-        int bgMode = (g_st.bgMode == 1) ? 1 : (g_st.bgMode == 2 ? 9 : g_st.venvMode);   // 2=黑底 → 9 纯黑
-        if (bgMode == 3) bgMode = 2;                      // 官方天空盒走全景采样
-        if (bgMode == 2) {
-            // 自定义全景：按类型/眼别选择采样方式
-            int k = g_st.panoKind;
-            if (k == 1) bgMode = 4;
-            else if (k == 2) bgMode = (e == 0) ? 5 : 6;
-            else if (k == 3) bgMode = (e == 0) ? 7 : 8;
+        if (g_st.bgMode == 3) {
+            if (g_cam.HasFrame()) {
+                DmPassParams pp{};
+                g_cam.ComputeAtwMatrix(rotE, g_headValid && g_st.imuEnabled != 0, pp.atw);
+                int camIdx = e ^ (g_cam.calib.swapEyes ? 1 : 0) ^ (g_st.swapEyes ? 1 : 0);
+                float rCam[3][3];
+                DmCam::MakeYPRMat(g_cam.calib.rectYpr[camIdx][0], g_cam.calib.rectYpr[camIdx][1],
+                                  g_cam.calib.rectYpr[camIdx][2], rCam);
+                if (fabsf(g_cam.calib.comYpr[0]) > 0.001f || fabsf(g_cam.calib.comYpr[1]) > 0.001f ||
+                    fabsf(g_cam.calib.comYpr[2]) > 0.001f) {
+                    float rCom[3][3];
+                    DmCam::MakeYPRMat(g_cam.calib.comYpr[0], g_cam.calib.comYpr[1], g_cam.calib.comYpr[2], rCom);
+                    DmCam::MatMul3(rCam, rCom, pp.camR);
+                } else {
+                    memcpy(pp.camR, rCam, sizeof(pp.camR));
+                }
+                memcpy(pp.intr, g_cam.calib.intr[camIdx], sizeof(pp.intr));
+                memcpy(pp.dist, g_cam.calib.dist[camIdx], sizeof(pp.dist));
+                float ptScale = (g_st.passthroughScale > 0.2f) ? g_st.passthroughScale : 1.0f;
+                pp.tanX = tanX / ptScale;
+                pp.tanY = tanY / ptScale;
+                float xcam = (camIdx == 0) ? -g_cam.calib.realBaseMm * 0.5f : g_cam.calib.realBaseMm * 0.5f;
+                float xeye = (camIdx == 0) ? -g_cam.calib.ipdMm * 0.5f : g_cam.calib.ipdMm * 0.5f;
+                float z0 = (g_cam.calib.syncDistMm > 200.0f) ? g_cam.calib.syncDistMm : 2000.0f;
+                pp.dx = -(xeye - xcam) / z0;
+                pp.gain = g_cam.agcGain * g_st.bgBrightness;
+                pp.eyeOffsetU = (camIdx == 0) ? 0.0f : 0.5f;
+                pp.mirrorX = ((g_st.passthroughMirror != 0) ^ (g_cam.calib.mirrorX != 0)) ? 1.0f : 0.0f;
+                g_gfx.DrawPassthrough(g_cam.srv, pp);
+            } else {
+                g_gfx.DrawBackground(9, 1.0f, right, up, fwd, tanX, tanY, NULL);
+            }
+        } else {
+            bool isBlackBg = (g_st.bgMode == 2) ||
+                             (g_st.bgMode == 0 && g_st.venvMode == 3 && wcsstr(g_st.panoPath, L"black360") != NULL);
+            int bgMode = isBlackBg ? 9 : ((g_st.bgMode == 1) ? 1 : g_st.venvMode);   // 2=黑底 → 9 纯黑
+            if (bgMode == 3) bgMode = 2;                      // 官方天空盒走全景采样
+            if (bgMode == 2) {
+                // 自定义全景：按类型/眼别选择采样方式
+                int k = g_st.panoKind;
+                if (k == 1) bgMode = 4;
+                else if (k == 2) bgMode = (e == 0) ? 5 : 6;
+                else if (k == 3) bgMode = (e == 0) ? 7 : 8;
+            }
+            bool needPano = (bgMode == 2 || (bgMode >= 3 && bgMode <= 8));
+            ID3D11ShaderResourceView* pano = needPano ? g_panoSrv : NULL;
+            if (needPano && !pano) bgMode = 1;
+            if (bgMode >= 0)
+                g_gfx.DrawBackground(bgMode, g_st.bgBrightness, right, up, fwd, tanX, tanY, pano);
         }
-        ID3D11ShaderResourceView* pano = (bgMode == 2) ? g_panoSrv : NULL;
-        if (bgMode == 2 && !pano) bgMode = 1;
-        if (bgMode >= 0)
-            g_gfx.DrawBackground(bgMode, g_st.bgBrightness, right, up, fwd, tanX, tanY, pano);
 
         if (!g_screenHidden && g_st.opacity > 0.001f && g_cap.srv) {
             float u0 = 0, u1 = 1, v0 = 0, v1 = 1;
@@ -863,8 +1031,10 @@ static void RenderFrame(double dt) {
                 g_gfx.SetCursorRect(0, 0, 0, 0);
             }
             g_gfx.SetUv(u0, v0, u1, v1);
+            g_gfx.SetSurfaceMode(true, g_cap.texFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
             g_gfx.DrawQuad(screenMesh.data(), (int)screenMesh.size(), g_cap.srv,
                            g_screenHidden ? 0.0f : g_st.opacity, false);
+            g_gfx.SetSurfaceMode(false, false);
             g_gfx.SetCursorTexture(NULL);
             g_gfx.SetCursorRect(0, 0, 0, 0);
             if (rangeHintOn && !rangeRing.empty()) {
@@ -924,7 +1094,7 @@ static void RenderFrame(double dt) {
             g_gfx.FillRectPanel(x0 + W - 12 - b, H - 12 - b, b, b, 1, 1, 0);    // 右下 黄
         }
     }
-    if (g_out.IsValid()) g_out.Present(g_gfx.ctx, g_gfx.rtTex);
+    if (g_out.IsValid()) g_out.Present(g_gfx.ctx, g_gfx.rtTex, g_st.vsync != 0);
     else Sleep(11);                 // 无头模式限一下速，别把 CPU 吃满
     g_frameCount++;
     g_fpsFrames++;
@@ -1004,12 +1174,24 @@ static int RunDesktopMode() {
         DmLog("无头模式：不建输出窗口，只渲染到内存（用于调试/截图）");
     }
     g_hud.Ensure(g_gfx.dev);
-    if (!g_cap.Start(g_gfx.dev, g_gfx.ctx, g_st.monitorIndex, &err))
+    if (!g_cap.Start(g_gfx.dev, g_gfx.ctx, g_st.monitorIndex, g_st.monitorDevice, g_out.deviceName, &err)) {
         DmLog("屏幕采集启动失败：%s", err.c_str());
+    } else {
+        g_st.monitorIndex = g_cap.index;
+        wcsncpy(g_st.monitorDevice, g_cap.device.c_str(), 63);
+        g_st.monitorDevice[63] = 0;
+    }
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExW(DmIniPath().c_str(), GetFileExInfoStandard, &fa))
+            g_iniStamp = fa.ftLastWriteTime;
+    }
     int fail[32], nf = 0;
     int nfail = g_hk.Install(g_st, fail, &nf);
     if (nfail) ToastShow(Fmt(L"%d 个热键被占用，见监控面板", nfail), 4000);
+    if (g_st.bgMode != 3) { g_prevBgMode = g_st.bgMode; g_prevVenvMode = g_st.venvMode; }
     ReloadPanorama();
+    SyncPassthroughCam();
 
     g_imu.gyroScale = g_st.gyroScale;
     g_imu.accelScale = g_st.accelScale;
@@ -1135,23 +1317,22 @@ static int RunDesktopMode() {
                 // 灵敏度：角速度低于门限视为静止抖动 → 角速度归零，不积分不漂
                 fus.gyroGate = Rad(g_st.gyroGateDeg > 0.0f ? g_st.gyroGateDeg : 0.0f);
 
-                // 拿起/戴上检测：加速度模长明显偏离 9.8 → 说明在被搬动；
+                // 快速点头 / 拿起检测：检测俯仰角速度正负双向快速摆动（快速点头）或大幅度搬动，
                 // 安静下来后自动做一次姿态归零，让当前朝向成为正前方。
                 if (g_st.autoRezero && GetTickCount64() > g_suppressAutoZeroUntil) {
-                    // ---- 拿起检测（按"动作幅度"，不是时长）----
-                    // 实测：静止时加速度偏离 ≤0.35 m/s²、角速度 ≤1.7°/s；
-                    //       从桌上拿起→戴上→放下时，加速度偏离峰值 9.08 m/s²、角速度峰值 547.7°/s。
-                    // 判据：动作窗口内只要出现"够大"的动作（偏离 > 6 m/s² 或角速度 > 400°/s），
-                    //       就算被搬动过；动作停下后静止 0.5 秒即自动归零。
-                    const float kDevTrig  = 6.0f;     // m/s²（静止 0.35，拿起峰值 9.08）
-                    const float kGyroTrig = 400.0f;   // °/s （静止 1.7，拿起峰值 547.7）
-                    const float kActDev   = 1.0f;     // 判定"窗口还没停"的低门槛
-                    const float kActGyro  = 20.0f;
-                    const ULONGLONG kQuietMs = 500;    // 动作停下后静止多久归零
+                    const float kDevTrig    = 6.0f;     // m/s²（拿起/剧烈动作）
+                    const float kGyroTrig   = 400.0f;   // °/s
+                    const float kNodPeakDeg = 100.0f;   // 快速点头：同一次动作内俯仰正负角速度峰值均需超过该值
+                    const float kActDev     = 1.0f;     // 判定"动作窗口还没停"的低门槛
+                    const float kActGyro    = 20.0f;
+                    const ULONGLONG kQuietMs = 450;     // 动作停下后静止多久归零
                     float an = sqrtf(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
                     float dev = fabsf(an - 9.8f);
+                    float pitchDegS = gyro[0] * 57.29578f;   // Hmd.dll 原始 gyro[0] = 俯仰轴（点头）
+                    float yawDegS   = gyro[1] * 57.29578f;   // gyro[1] = 偏航轴（摇头）
                     float gmag = sqrtf(gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2]) * 57.29578f;
                     static float peakDev = 0.0f, peakGyro = 0.0f;
+                    static float peakPitchPos = 0.0f, peakPitchNeg = 0.0f, peakYawAbs = 0.0f;
                     static bool  active = false;
                     static ULONGLONG tLastMotion = 0;
                     ULONGLONG nowH = GetTickCount64();
@@ -1161,18 +1342,25 @@ static int RunDesktopMode() {
                         tLastMotion = nowH;
                         if (dev > peakDev) peakDev = dev;
                         if (gmag > peakGyro) peakGyro = gmag;
+                        if (pitchDegS > peakPitchPos) peakPitchPos = pitchDegS;
+                        if (-pitchDegS > peakPitchNeg) peakPitchNeg = -pitchDegS;
+                        if (fabsf(yawDegS) > peakYawAbs) peakYawAbs = fabsf(yawDegS);
                     } else if (active && nowH - tLastMotion > kQuietMs) {
                         active = false;
-                        bool big = (peakDev > kDevTrig) || (peakGyro > kGyroTrig);
-                        float pd = peakDev, pg = peakGyro;
-                        peakDev = peakGyro = 0.0f;
-                        if (big) {
+                        bool bigPickup = (peakDev > kDevTrig) || (peakGyro > kGyroTrig);
+                        bool nod = (peakPitchPos >= kNodPeakDeg && peakPitchNeg >= kNodPeakDeg) &&
+                                   (peakPitchPos >= peakYawAbs * 0.75f || peakPitchNeg >= peakYawAbs * 0.75f);
+                        float pd = peakDev, pg = peakGyro, pp = peakPitchPos, pn = peakPitchNeg;
+                        peakDev = peakGyro = peakPitchPos = peakPitchNeg = peakYawAbs = 0.0f;
+                        if (nod || bigPickup) {
                             extern volatile LONG g_poseZeroReq;
                             g_poseZeroReq = 1;
-                            DmLog("检测到拿起（峰值 偏离%.2f m/s² / 角速度%.0f°/s）后静止：已自动姿态归零", pd, pg);
+                            DmLog("检测到%s（峰值 偏离%.2f m/s² / 角速度%.0f°/s / 俯仰+%.0f -%.0f°/s）后静止：已自动姿态归零",
+                                  nod ? "快速点头" : "拿起/剧烈动作", pd, pg, pp, pn);
                             ToastShow(L"已自动归零（当前朝向=正前方）");
                         } else {
-                            DmLog("动作幅度不够（峰值 偏离%.2f m/s² / 角速度%.0f°/s）：不归零", pd, pg);
+                            DmLog("动作幅度不够（峰值 偏离%.2f m/s² / 角速度%.0f°/s / 俯仰+%.0f -%.0f°/s）：不归零",
+                                  pd, pg, pp, pn);
                         }
                     }
                 }
@@ -1294,6 +1482,14 @@ static int RunDesktopMode() {
 
         if (g_cap.started && g_cap.Acquire()) g_capFramesStat++;
         g_cap.UpdateCursor(g_gfx.dev);
+        if (g_st.bgMode == 3) {
+            g_cam.RecordPose(g_headRot, g_headValid && g_st.imuEnabled != 0);
+            g_cam.UploadToGpu(g_gfx.dev, g_gfx.ctx);
+            if (!g_cam.HasFrame() && !g_camErrToasted && g_camStartTick > 0 && now - g_camStartTick > 2200) {
+                g_camErrToasted = true;
+                ToastShow(L"未检测到 6DoF 透视摄像头（请检查套件 USB 连接）", 3200);
+            }
+        }
 
         // 调试：给头姿叠加模拟角度，用于验证背景是否随头部旋转（3DOF）
         if (g_st.simYaw != 0.0f || g_st.simPitch != 0.0f) {
@@ -1412,6 +1608,8 @@ static int RunDesktopMode() {
 
     SaveNow();
     g_hk.Uninstall();
+    g_cam.Stop();
+    g_cam.ReleaseGpu();
     g_imu.Stop();
     g_cap.Stop();
     g_hud.Destroy();

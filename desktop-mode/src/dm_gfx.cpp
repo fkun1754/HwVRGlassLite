@@ -18,7 +18,7 @@ cbuffer Frame : register(b0)
     float4 gRayX;     // 眼的右向量(xyz) + tanHalfX
     float4 gRayY;     // 眼的上向量(xyz) + tanHalfY
     float4 gFwd;      // 眼的前向量(xyz) + 背景模式
-    float4 gP;        // 亮度, 时间, 保留, 保留
+    float4 gP;        // 亮度, linearToSrgb(1=FP16线性转sRGB), opaqueSource(1=忽略纹理Alpha), 保留
     float4 gLens;     // 畸变 k1, k2, 1/缩放, 立体视差
     float4 gLens2;    // 官方: k3, k4, k5, d
     float4 gLens3;    // 官方: k0, scale, 模式(1=官方多项式), 保留
@@ -46,6 +46,14 @@ float4 PSQuad(VSOut i) : SV_TARGET
     if (gUv.x < -0.5) return float4(gTint.rgb, gTint.a);   // 纯色矩形（校准图案/面板空间 UI）
     float2 uv = float2(lerp(gUv.x, gUv.z, i.uv.x), lerp(gUv.y, gUv.w, i.uv.y));
     float4 c = gTex.Sample(gSamp, uv);
+    if (gP.y > 0.5) {
+        // R16G16B16A16_FLOAT（线性 scRGB）→ sRGB，避免暗部/灰阶被压成全黑
+        float3 lin = max(c.rgb, 0.0);
+        float3 lo = lin * 12.92;
+        float3 hi = 1.055 * pow(saturate(lin), 1.0 / 2.4) - 0.055;
+        c.rgb = (lin <= 0.0031308) ? lo : hi;
+    }
+    if (gP.z > 0.5) c.a = 1.0;                             // 桌面画面恒不透明，不受 DWM alpha=0 影响
     // 指针已合成进桌面：在桌面 UV 空间里叠加，跟着曲面一起弯
     if (gCur.z > gCur.x && gCur.w > gCur.y &&
         uv.x >= gCur.x && uv.x <= gCur.z && uv.y >= gCur.y && uv.y <= gCur.w) {
@@ -110,11 +118,13 @@ float4 PSBg(BgOut i) : SV_TARGET
     float br = gP.x;
     int mode = (int)gFwd.w;
     float3 rgb;
-    if (mode == 2) {
+    if (mode == 9) {
+        rgb = float3(0.0, 0.0, 0.0);            // 纯黑 360°（黑底）
+    } else if (mode == 2) {
         float u = atan2(d.x, -d.z) / 6.2831853 + 0.5;
         float v = acos(clamp(d.y, -1.0, 1.0)) / 3.14159265;
         rgb = gTex.Sample(gSamp, float2(u, v)).rgb;
-    } else if (mode >= 3) {
+    } else if (mode >= 3 && mode <= 8) {
         // 3=360 2D  4=180 2D  5=360 左眼  6=360 右眼  7=180 左眼  8=180 右眼
         bool stereo = (mode >= 5);
         bool half180 = (mode == 4) || (mode >= 7);
@@ -135,8 +145,6 @@ float4 PSBg(BgOut i) : SV_TARGET
         } else {
             rgb = gTex.Sample(gSamp, float2(u, v)).rgb;
         }
-    } else if (mode == 9) {
-        rgb = float3(0.0, 0.0, 0.0);            // 纯黑 360°（黑底）
     } else if (mode == 1) {
         float h = clamp(d.y, -1.0, 1.0);
         float3 zenith = float3(0.04, 0.07, 0.15);
@@ -170,7 +178,67 @@ float4 PSBg(BgOut i) : SV_TARGET
     }
     return float4(rgb * br, 1.0);
 }
+
+cbuffer PassCB : register(b1)
+{
+    float4 gAtw0;   // atw row 0 (xyz), tanX (w)
+    float4 gAtw1;   // atw row 1 (xyz), tanY (w)
+    float4 gAtw2;   // atw row 2 (xyz), dx   (w)
+    float4 gCam0;   // camR row 0 (xyz), gain (w)
+    float4 gCam1;   // camR row 1 (xyz), eyeOffsetU (w)
+    float4 gCam2;   // camR row 2 (xyz), mirrorX (w)
+    float4 gIntr;   // fx, fy, cx, cy
+    float4 gDist;   // k0, k1, k3, k4
+};
+
+// ---- 6DoF 双目透视着色器：3DoF ATW + IPD 重投影 + 官方立体校正 + FTheta 鱼眼采样 ----
+float4 PSPass(BgOut i) : SV_TARGET
+{
+    float rx = i.ndc.x * gAtw0.w;
+    if (gCam2.w > 0.5) rx = -rx;
+    float ry = -i.ndc.y * gAtw1.w;
+    float3 dNow = float3(rx, ry, 1.0);
+    float3 dCap = float3(dot(gAtw0.xyz, dNow), dot(gAtw1.xyz, dNow), dot(gAtw2.xyz, dNow));
+    if (dCap.z <= 0.05) return float4(0.0, 0.0, 0.0, 1.0);
+
+    float3 pRect = float3(dCap.x / dCap.z + gAtw2.w, dCap.y / dCap.z, 1.0);
+    float3 pc = float3(dot(gCam0.xyz, pRect), dot(gCam1.xyz, pRect), dot(gCam2.xyz, pRect));
+    if (pc.z <= 0.05) return float4(0.0, 0.0, 0.0, 1.0);
+    float2 p = pc.xy / pc.z;
+
+    float r = length(p);
+    float th = min(atan(r), 1.25);
+    float t2 = th * th;
+    float t3 = th * t2;
+    float t5 = t3 * t2;
+    float t7 = t5 * t2;
+    float t9 = t7 * t2;
+    float rd = th + gDist.x * t3 + gDist.y * t5 + gDist.z * t7 + gDist.w * t9;
+    float s = (r > 1e-5) ? (rd / r) : 1.0;
+
+    float su = (p.x * s * gIntr.x + gIntr.z) * (1.0 / 640.0);
+    float sv = (p.y * s * gIntr.y + gIntr.w) * (1.0 / 480.0);
+    if (su <= 0.002 || su >= 0.998 || sv <= 0.002 || sv >= 0.998)
+        return float4(0.0, 0.0, 0.0, 1.0);
+
+    float edge = saturate(min(min(su, 1.0 - su), min(sv, 1.0 - sv)) * 40.0);
+    float uTex = gCam1.w + clamp(su, 0.001, 0.999) * 0.5;
+    float yVal = gTex.Sample(gSamp, float2(uTex, sv)).r;
+    float lum = saturate(yVal * gCam0.w) * edge;
+    return float4(lum, lum, lum, 1.0);
+}
 )";
+
+struct DmPassCB {
+    float atw0[4];
+    float atw1[4];
+    float atw2[4];
+    float cam0[4];
+    float cam1[4];
+    float cam2[4];
+    float intr[4];
+    float dist[4];
+};
 
 struct DmCB {
     float vp[16];
@@ -213,32 +281,44 @@ bool DmGfx::Create(const std::string& shaderSrc, std::string* err) {
     HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, want, 2,
                                    D3D11_SDK_VERSION, &dev, &fl, &ctx);
     if (FAILED(hr)) { if (err) *err = "D3D11CreateDevice 失败"; return false; }
+    {
+        IDXGIDevice1* dx1 = NULL;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx1)) && dx1) {
+            dx1->SetMaximumFrameLatency(1);    // 降低 GPU 排队帧延迟
+            dx1->Release();
+        }
+    }
 
     const char* src = shaderSrc.empty() ? kHLSL : shaderSrc.c_str();
-    ID3DBlob* vsb = NULL; ID3DBlob* psb = NULL; ID3DBlob* bgb = NULL; ID3DBlob* pbg = NULL; ID3DBlob* blb = NULL;
+    ID3DBlob* vsb = NULL; ID3DBlob* psb = NULL; ID3DBlob* bgb = NULL; ID3DBlob* pbg = NULL; ID3DBlob* blb = NULL; ID3DBlob* ppb = NULL;
     if (!Compile(src, "VSQuad", "vs_4_0", &vsb, err)) return false;
     if (!Compile(src, "PSQuad", "ps_4_0", &psb, err)) return false;
     if (!Compile(src, "VSBg", "vs_4_0", &bgb, err)) return false;
     if (!Compile(src, "PSBg", "ps_4_0", &pbg, err)) return false;
     if (!Compile(src, "PSBlit", "ps_4_0", &blb, err)) return false;
+    if (!Compile(src, "PSPass", "ps_4_0", &ppb, err)) return false;
 
     dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), NULL, &vsQuad);
     dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), NULL, &psQuad);
     dev->CreateVertexShader(bgb->GetBufferPointer(), bgb->GetBufferSize(), NULL, &vsBg);
     dev->CreatePixelShader(pbg->GetBufferPointer(), pbg->GetBufferSize(), NULL, &psBg);
     dev->CreatePixelShader(blb->GetBufferPointer(), blb->GetBufferSize(), NULL, &psBlit);
+    dev->CreatePixelShader(ppb->GetBufferPointer(), ppb->GetBufferSize(), NULL, &psPass);
 
     D3D11_INPUT_ELEMENT_DESC il[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
     };
     dev->CreateInputLayout(il, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), &layout);
-    vsb->Release(); psb->Release(); bgb->Release(); pbg->Release();
+    vsb->Release(); psb->Release(); bgb->Release(); pbg->Release(); blb->Release(); ppb->Release();
 
     D3D11_BUFFER_DESC bd; ZeroMemory(&bd, sizeof(bd));
     bd.Usage = D3D11_USAGE_DYNAMIC; bd.ByteWidth = sizeof(DmCB);
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     dev->CreateBuffer(&bd, NULL, &cb);
+
+    bd.ByteWidth = sizeof(DmPassCB);
+    dev->CreateBuffer(&bd, NULL, &cbPass);
 
     bd.ByteWidth = sizeof(DmVert) * 16384;
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
@@ -284,11 +364,13 @@ void DmGfx::Destroy() {
     if (psQuad) { psQuad->Release(); psQuad = NULL; }
     if (psBg) { psBg->Release(); psBg = NULL; }
     if (psBlit) { psBlit->Release(); psBlit = NULL; }
+    if (psPass) { psPass->Release(); psPass = NULL; }
     if (eyeSrv) { eyeSrv->Release(); eyeSrv = NULL; }
     if (eyeRtv) { eyeRtv->Release(); eyeRtv = NULL; }
     if (eyeTex) { eyeTex->Release(); eyeTex = NULL; }
     if (layout) { layout->Release(); layout = NULL; }
     if (cb) { cb->Release(); cb = NULL; }
+    if (cbPass) { cbPass->Release(); cbPass = NULL; }
     if (vb) { vb->Release(); vb = NULL; }
     if (sampLinear) { sampLinear->Release(); sampLinear = NULL; }
     if (sampPoint) { sampPoint->Release(); sampPoint = NULL; }
@@ -483,6 +565,37 @@ void DmGfx::DrawBackground(int mode, float brightness, const Vec3& right, const 
     ctx->IASetInputLayout(layout);
 }
 
+void DmGfx::DrawPassthrough(ID3D11ShaderResourceView* camSrv, const DmPassParams& params) {
+    if (!camSrv || !psPass || !cbPass) return;
+    DmPassCB c;
+    c.atw0[0] = params.atw[0][0];  c.atw0[1] = params.atw[0][1];  c.atw0[2] = params.atw[0][2];  c.atw0[3] = params.tanX;
+    c.atw1[0] = params.atw[1][0];  c.atw1[1] = params.atw[1][1];  c.atw1[2] = params.atw[1][2];  c.atw1[3] = params.tanY;
+    c.atw2[0] = params.atw[2][0];  c.atw2[1] = params.atw[2][1];  c.atw2[2] = params.atw[2][2];  c.atw2[3] = params.dx;
+    c.cam0[0] = params.camR[0][0]; c.cam0[1] = params.camR[0][1]; c.cam0[2] = params.camR[0][2]; c.cam0[3] = params.gain;
+    c.cam1[0] = params.camR[1][0]; c.cam1[1] = params.camR[1][1]; c.cam1[2] = params.camR[1][2]; c.cam1[3] = params.eyeOffsetU;
+    c.cam2[0] = params.camR[2][0]; c.cam2[1] = params.camR[2][1]; c.cam2[2] = params.camR[2][2]; c.cam2[3] = params.mirrorX;
+    memcpy(c.intr, params.intr, sizeof(c.intr));
+    memcpy(c.dist, params.dist, sizeof(c.dist));
+
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (SUCCEEDED(ctx->Map(cbPass, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        memcpy(ms.pData, &c, sizeof(c));
+        ctx->Unmap(cbPass, 0);
+    }
+    ctx->IASetInputLayout(NULL);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vsBg, NULL, 0);
+    ctx->PSSetShader(psPass, NULL, 0);
+    ctx->PSSetConstantBuffers(1, 1, &cbPass);
+    ctx->PSSetShaderResources(0, 1, &camSrv);
+    ctx->PSSetSamplers(0, 1, &sampLinear);
+    ctx->OMSetBlendState(blendOpaque, NULL, 0xFFFFFFFF);
+    ctx->Draw(3, 0);
+    ID3D11ShaderResourceView* none[1] = { NULL };
+    ctx->PSSetShaderResources(0, 1, none);
+    ctx->IASetInputLayout(layout);
+}
+
 // 面板像素坐标画纯色矩形（直接写 RT，用于校准图案）
 void DmGfx::FillRectPanel(float px, float py, float pw, float ph, float R, float G, float B, float A) {
     if (!rtv || rtW == 0 || rtH == 0) return;
@@ -554,7 +667,7 @@ void DmGfx::DrawQuad(const DmVert* verts, int n, ID3D11ShaderResourceView* srv, 
     c.rayX[0] = c.rayX[1] = c.rayX[2] = c.rayX[3] = 0;
     c.rayY[0] = c.rayY[1] = c.rayY[2] = c.rayY[3] = 0;
     c.fwd[0] = c.fwd[1] = c.fwd[2] = c.fwd[3] = 0;
-    c.p[0] = 1; c.p[1] = 0; c.p[2] = 0; c.p[3] = 0;
+    c.p[0] = 1; c.p[1] = g_surfLinear; c.p[2] = g_surfOpaque; c.p[3] = 0;
     if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
         memcpy(ms.pData, &c, sizeof(c));
         ctx->Unmap(cb, 0);
@@ -567,6 +680,11 @@ void DmGfx::EndEye() {
 }
 
 void DmGfx::SetCursorTexture(ID3D11ShaderResourceView* srv) { g_curSrv = srv; }
+
+void DmGfx::SetSurfaceMode(bool opaqueSource, bool linearToSrgb) {
+    g_surfOpaque = opaqueSource ? 1.0f : 0.0f;
+    g_surfLinear = linearToSrgb ? 1.0f : 0.0f;
+}
 
 void DmGfx::SetCursorRect(float u0, float v0, float u1, float v1) {
     g_cur[0] = u0; g_cur[1] = v0; g_cur[2] = u1; g_cur[3] = v1;

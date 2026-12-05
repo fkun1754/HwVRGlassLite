@@ -16,6 +16,7 @@ struct DmOutput {
     ID3D11RenderTargetView* backRtv = NULL;
     uint32_t w = 0, h = 0;
     int monitorIndex = -1;
+    std::wstring deviceName;
     bool exclusive = false;      // 是否已进入独占全屏
 
     bool Create(ID3D11Device* dev, int monitorIndex, std::string* err, bool wantExclusive = true);

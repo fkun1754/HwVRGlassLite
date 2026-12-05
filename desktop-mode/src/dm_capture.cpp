@@ -2,54 +2,167 @@
 #include "dm_capture.h"
 #include "dm_log.h"
 #include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <stdio.h>
+#include <algorithm>
+#include <cwctype>
 
-struct MonEnumCtx { std::vector<DmMonitorInfo>* out; };
+static std::wstring ToUpperStr(std::wstring s) {
+    for (size_t i = 0; i < s.size(); i++) s[i] = (wchar_t)towupper(s[i]);
+    return s;
+}
+
+static bool HasGlassesToken(const std::wstring& s) {
+    if (s.empty()) return false;
+    std::wstring u = ToUpperStr(s);
+    return u.find(L"HUAWEI") != std::wstring::npos
+        || u.find(L"HWV") != std::wstring::npos
+        || u.find(L"AV03") != std::wstring::npos;
+}
+
+// 通过 QueryDisplayConfig 查 GDI 设备名对应的 EDID 友好名与硬件路径
+static void QueryDisplayEdidInfo(const std::wstring& gdiDev, std::wstring* friendlyOut, std::wstring* pathOut) {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || np == 0) return;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), NULL) != ERROR_SUCCESS) return;
+    for (UINT32 i = 0; i < np; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sn; ZeroMemory(&sn, sizeof(sn));
+        sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sn.header.size = sizeof(sn);
+        sn.header.adapterId = paths[i].sourceInfo.adapterId;
+        sn.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(sn.viewGdiDeviceName, gdiDev.c_str()) != 0) continue;
+
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn; ZeroMemory(&tn, sizeof(tn));
+        tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size = sizeof(tn);
+        tn.header.adapterId = paths[i].targetInfo.adapterId;
+        tn.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tn.header) == ERROR_SUCCESS) {
+            if (friendlyOut && tn.monitorFriendlyDeviceName[0]) *friendlyOut = tn.monitorFriendlyDeviceName;
+            if (pathOut && tn.monitorDevicePath[0]) *pathOut = tn.monitorDevicePath;
+        }
+        break;
+    }
+}
+
+struct MonEnumCtx {
+    std::vector<DmMonitorInfo>* out;
+    std::wstring excludeDevice;
+};
 
 static BOOL CALLBACK MonProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
-    auto* out = (std::vector<DmMonitorInfo>*)lp;
+    auto* ctx = (MonEnumCtx*)lp;
     MONITORINFOEXW mi; mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+
+    std::wstring devName = mi.szDevice;
+    if (!ctx->excludeDevice.empty() && _wcsicmp(devName.c_str(), ctx->excludeDevice.c_str()) == 0)
+        return TRUE;
+
+    // 真实物理像素分辨率（不受进程 DPI 影响）
+    uint32_t physW = (uint32_t)(mi.rcMonitor.right - mi.rcMonitor.left);
+    uint32_t physH = (uint32_t)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        physW = dm.dmPelsWidth;
+        physH = dm.dmPelsHeight;
+    }
+
+    // 过滤眼镜屏：分辨率 3200x1600 / 1600x3200，或设备名/硬件 ID 含 HUAWEI / HWV / AV03
+    if ((physW == 3200 && physH == 1600) || (physW == 1600 && physH == 3200))
+        return TRUE;
+
+    std::wstring devStr, devId;
+    DISPLAY_DEVICEW dd; ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) {
+        devStr = dd.DeviceString;
+        devId = dd.DeviceID;
+    }
+    std::wstring edidName, edidPath;
+    QueryDisplayEdidInfo(devName, &edidName, &edidPath);
+
+    if (HasGlassesToken(devName) || HasGlassesToken(devStr) || HasGlassesToken(devId) ||
+        HasGlassesToken(edidName) || HasGlassesToken(edidPath))
+        return TRUE;
+
     DmMonitorInfo m;
-    m.device = mi.szDevice;
+    m.device = devName;
     m.rect = mi.rcMonitor;
     m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-    m.w = mi.rcMonitor.right - mi.rcMonitor.left;
-    m.h = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    // 友好名
-    DISPLAY_DEVICEW dd; dd.cb = sizeof(dd);
-    if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) m.name = dd.DeviceString;
-    out->push_back(m);
+    m.w = physW;
+    m.h = physH;
+    m.name = !edidName.empty() ? edidName : devStr;
+    ctx->out->push_back(m);
     return TRUE;
 }
 
-std::vector<DmMonitorInfo> DmEnumMonitors() {
+std::vector<DmMonitorInfo> DmEnumMonitors(const std::wstring& excludeDevice) {
     std::vector<DmMonitorInfo> v;
-    EnumDisplayMonitors(NULL, NULL, MonProc, (LPARAM)&v);
-    // 主屏放第一个
-    for (size_t i = 0; i < v.size(); i++)
-        if (v[i].primary && i != 0) { std::swap(v[0], v[i]); break; }
+    MonEnumCtx ctx;
+    ctx.out = &v;
+    ctx.excludeDevice = excludeDevice;
+    EnumDisplayMonitors(NULL, NULL, MonProc, (LPARAM)&ctx);
+    // 主屏排第一，其余按物理位置从左到右、从上到下排序（与控制面板保持完全一致）
+    std::sort(v.begin(), v.end(), [](const DmMonitorInfo& a, const DmMonitorInfo& b) {
+        if (a.primary != b.primary) return a.primary;
+        if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+        if (a.rect.top != b.rect.top) return a.rect.top < b.rect.top;
+        return a.device < b.device;
+    });
     return v;
 }
 
 void DmCapture::Stop() {
     if (dup) { dup->Release(); dup = NULL; }
+    if (capStaging) { capStaging->Release(); capStaging = NULL; }
+    if (capCtx) { capCtx->Release(); capCtx = NULL; }
+    if (capDev) { capDev->Release(); capDev = NULL; }
+    capStgW = capStgH = 0;
     if (srv) { srv->Release(); srv = NULL; }
     if (tex) { tex->Release(); tex = NULL; }
     if (curSrv) { curSrv->Release(); curSrv = NULL; }
     curHandle = NULL;
+    curVisible = false;
     started = false;
     w = h = 0;
+    texFmt = DXGI_FORMAT_UNKNOWN;
 }
 
-bool DmCapture::Start(ID3D11Device* d, ID3D11DeviceContext* c, int monitorIndex, std::string* err) {
+bool DmCapture::Start(ID3D11Device* d, ID3D11DeviceContext* c, int monitorIndex,
+                      const std::wstring& preferDevice,
+                      const std::wstring& excludeDev,
+                      std::string* err) {
     Stop();
     dev = d; ctx = c;
-    auto mons = DmEnumMonitors();
-    if (mons.empty()) { if (err) *err = "没有找到显示器"; return false; }
-    if (monitorIndex < 0 || monitorIndex >= (int)mons.size()) monitorIndex = 0;
-    index = monitorIndex;
-    const DmMonitorInfo& m = mons[monitorIndex];
+    excludeDevice = excludeDev;
+    auto mons = DmEnumMonitors(excludeDevice);
+    monitorCount = (int)mons.size();
+    if (mons.empty()) { if (err) *err = "没有找到可投影的显示器（已忽略眼镜屏）"; return false; }
+
+    int chosen = -1;
+    if (!preferDevice.empty()) {
+        for (size_t i = 0; i < mons.size(); i++) {
+            if (_wcsicmp(mons[i].device.c_str(), preferDevice.c_str()) == 0) {
+                chosen = (int)i;
+                break;
+            }
+        }
+    }
+    if (chosen < 0) {
+        if (monitorIndex < 0 || monitorIndex >= (int)mons.size()) monitorIndex = 0;
+        chosen = monitorIndex;
+    }
+
+    index = chosen;
+    const DmMonitorInfo& m = mons[chosen];
+    device = m.device;
+    name = m.name;
+    monW = m.w;
+    monH = m.h;
     rect = m.rect;
 
     IDXGIDevice* dxdev = NULL;
@@ -65,79 +178,176 @@ bool DmCapture::Start(ID3D11Device* d, ID3D11DeviceContext* c, int monitorIndex,
         IDXGIOutput* o = NULL;
         if (ad->EnumOutputs(i, &o) == DXGI_ERROR_NOT_FOUND) break;
         DXGI_OUTPUT_DESC od; o->GetDesc(&od);
-        if (!wcscmp(od.DeviceName, m.device.c_str())) { target = o; break; }
+        if (!_wcsicmp(od.DeviceName, m.device.c_str())) { target = o; break; }
         o->Release();
+    }
+
+    ID3D11Device* dupDevice = dev;
+    if (!target) {
+        // 跨显卡兜底：在所有 DXGI 适配器上查找该输出（例如笔记本核显屏）
+        IDXGIFactory1* fac = NULL;
+        if (SUCCEEDED(ad->GetParent(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
+            IDXGIAdapter1* foundAd = NULL;
+            for (UINT ai = 0; !target; ai++) {
+                IDXGIAdapter1* a1 = NULL;
+                if (fac->EnumAdapters1(ai, &a1) == DXGI_ERROR_NOT_FOUND) break;
+                for (UINT oi = 0; ; oi++) {
+                    IDXGIOutput* o = NULL;
+                    if (a1->EnumOutputs(oi, &o) == DXGI_ERROR_NOT_FOUND) break;
+                    DXGI_OUTPUT_DESC od; o->GetDesc(&od);
+                    if (!_wcsicmp(od.DeviceName, m.device.c_str())) {
+                        target = o;
+                        foundAd = a1;
+                        foundAd->AddRef();
+                        break;
+                    }
+                    o->Release();
+                }
+                a1->Release();
+            }
+            fac->Release();
+            if (target && foundAd) {
+                D3D_FEATURE_LEVEL fl;
+                D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+                HRESULT hrC = D3D11CreateDevice(foundAd, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, want, 2,
+                                                D3D11_SDK_VERSION, &capDev, &fl, &capCtx);
+                foundAd->Release();
+                if (SUCCEEDED(hrC) && capDev && capCtx) {
+                    dupDevice = capDev;
+                    DmLog("屏幕采集：检测到跨显卡输出，已启用跨适配器采集路径");
+                } else {
+                    target->Release(); target = NULL;
+                }
+            } else if (foundAd) {
+                foundAd->Release();
+            }
+        }
     }
     ad->Release();
     if (!target) { if (err) *err = "DXGI 里找不到对应输出"; return false; }
 
-    IDXGIOutput1* o1 = NULL;
-    target->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
+    // 优先使用 DXGI 1.5 DuplicateOutput1 显式请求 B8G8R8A8_UNORM (fmt=87)，
+    // 防止 Windows WCG/HDR 显示器返回线性浮点 R16G16B16A16_FLOAT (fmt=10) 导致画面发黑/带宽翻倍。
+    HRESULT hr = E_NOINTERFACE;
+    IDXGIOutput5* o5 = NULL;
+    if (SUCCEEDED(target->QueryInterface(__uuidof(IDXGIOutput5), (void**)&o5)) && o5) {
+        const DXGI_FORMAT fmts[1] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+        hr = o5->DuplicateOutput1(dupDevice, 0, 1, fmts, &dup);
+        o5->Release();
+        if (SUCCEEDED(hr)) DmLog("屏幕采集：使用 DuplicateOutput1 (强制 B8G8R8A8_UNORM)");
+    }
+    if (FAILED(hr) || !dup) {
+        IDXGIOutput1* o1 = NULL;
+        target->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
+        if (!o1) { target->Release(); if (err) *err = "该输出不支持 Duplication"; return false; }
+        hr = o1->DuplicateOutput(dupDevice, &dup);
+        o1->Release();
+    }
     target->Release();
-    if (!o1) { if (err) *err = "该输出不支持 Duplication"; return false; }
-    HRESULT hr = o1->DuplicateOutput(dev, &dup);
-    o1->Release();
     if (FAILED(hr)) {
         char b[64]; sprintf(b, "DuplicateOutput 失败 hr=0x%08lX", (unsigned long)hr);
         if (err) *err = b;
         lastErr = (int)hr;
+        Stop();
         return false;
     }
     started = true;
-    DmLog("屏幕采集已启动：%S (%S) %ux%u", m.device.c_str(), m.name.c_str(), m.w, m.h);
+    DmLog("屏幕采集已启动：[%d/%d] %S (%S) %ux%u", index + 1, monitorCount, m.device.c_str(), m.name.c_str(), m.w, m.h);
     return true;
 }
 
 bool DmCapture::Acquire() {
     if (!started || !dup) return false;
-    DXGI_OUTDUPL_FRAME_INFO fi;
-    IDXGIResource* res = NULL;
-    HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
-    if (FAILED(hr)) {
-        // 锁屏 / 分辨率变化 / 权限变化：重建
-        DmLog("AcquireNextFrame 失败 hr=0x%08lX，重建采集", (unsigned long)hr);
-        lastErr = (int)hr;
-        int idx = index;
-        Start(dev, ctx, idx, NULL);
+    // 跳过仅鼠标更新包（LastPresentTime==0），避免拖慢真实桌面帧同步
+    for (int tries = 0; tries < 4; tries++) {
+        DXGI_OUTDUPL_FRAME_INFO fi;
+        ZeroMemory(&fi, sizeof(fi));
+        IDXGIResource* res = NULL;
+        HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+        if (FAILED(hr)) {
+            // 锁屏 / 分辨率变化 / 权限变化：重建
+            DmLog("AcquireNextFrame 失败 hr=0x%08lX，重建采集", (unsigned long)hr);
+            lastErr = (int)hr;
+            int idx = index;
+            std::wstring pref = device;
+            std::wstring excl = excludeDevice;
+            Start(dev, ctx, idx, pref, excl, NULL);
+            return false;
+        }
+        if (fi.LastPresentTime.QuadPart == 0 && tex != NULL) {
+            if (res) res->Release();
+            dup->ReleaseFrame();
+            continue;
+        }
+        if (res) {
+            ID3D11Texture2D* src = NULL;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&src))) {
+                D3D11_TEXTURE2D_DESC sd;
+                src->GetDesc(&sd);
+                if (!tex || w != sd.Width || h != sd.Height || texFmt != sd.Format) {
+                    if (srv) { srv->Release(); srv = NULL; }
+                    if (tex) { tex->Release(); tex = NULL; }
+                    D3D11_TEXTURE2D_DESC td = sd;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    td.CPUAccessFlags = 0;
+                    td.MiscFlags = 0;
+                    td.ArraySize = 1;
+                    td.MipLevels = 1;
+                    if (FAILED(dev->CreateTexture2D(&td, NULL, &tex))) {
+                        DmLog("创建采集纹理失败 %ux%u fmt=%d", sd.Width, sd.Height, (int)sd.Format);
+                    } else {
+                        w = sd.Width; h = sd.Height;
+                        monW = w; monH = h;
+                        texFmt = td.Format;
+                        D3D11_SHADER_RESOURCE_VIEW_DESC vd; ZeroMemory(&vd, sizeof(vd));
+                        vd.Format = td.Format;
+                        vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                        vd.Texture2D.MipLevels = 1;
+                        dev->CreateShaderResourceView(tex, &vd, &srv);
+                        DmLog("采集尺寸 %ux%u fmt=%d", w, h, (int)td.Format);
+                    }
+                }
+                if (tex && srv) {
+                    if (capDev && capCtx) {
+                        // 跨显卡路径：在采集卡上拷到 staging，再上传到渲染卡的 tex
+                        if (!capStaging || capStgW != sd.Width || capStgH != sd.Height) {
+                            if (capStaging) { capStaging->Release(); capStaging = NULL; }
+                            D3D11_TEXTURE2D_DESC stg = sd;
+                            stg.Usage = D3D11_USAGE_STAGING;
+                            stg.BindFlags = 0;
+                            stg.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                            stg.MiscFlags = 0;
+                            stg.ArraySize = 1;
+                            stg.MipLevels = 1;
+                            if (SUCCEEDED(capDev->CreateTexture2D(&stg, NULL, &capStaging))) {
+                                capStgW = sd.Width; capStgH = sd.Height;
+                            }
+                        }
+                        if (capStaging) {
+                            capCtx->CopyResource(capStaging, src);
+                            D3D11_MAPPED_SUBRESOURCE mp;
+                            if (SUCCEEDED(capCtx->Map(capStaging, 0, D3D11_MAP_READ, 0, &mp))) {
+                                ctx->UpdateSubresource(tex, 0, NULL, mp.pData, mp.RowPitch, 0);
+                                capCtx->Unmap(capStaging, 0);
+                            }
+                        }
+                    } else {
+                        ctx->CopyResource(tex, src);
+                    }
+                }
+                src->Release();
+            }
+            res->Release();
+            dup->ReleaseFrame();
+            frames++;
+            return true;
+        }
+        dup->ReleaseFrame();
         return false;
     }
-    if (res) {
-        ID3D11Texture2D* src = NULL;
-        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&src))) {
-            D3D11_TEXTURE2D_DESC sd;
-            src->GetDesc(&sd);
-            if (!tex || w != sd.Width || h != sd.Height) {
-                if (srv) { srv->Release(); srv = NULL; }
-                if (tex) { tex->Release(); tex = NULL; }
-                D3D11_TEXTURE2D_DESC td = sd;
-                td.Usage = D3D11_USAGE_DEFAULT;
-                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                td.CPUAccessFlags = 0;
-                td.MiscFlags = 0;
-                td.ArraySize = 1;
-                td.MipLevels = 1;
-                if (FAILED(dev->CreateTexture2D(&td, NULL, &tex))) {
-                    DmLog("创建采集纹理失败 %ux%u", sd.Width, sd.Height);
-                } else {
-                    w = sd.Width; h = sd.Height;
-                    D3D11_SHADER_RESOURCE_VIEW_DESC vd; ZeroMemory(&vd, sizeof(vd));
-                    vd.Format = td.Format;
-                    vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                    vd.Texture2D.MipLevels = 1;
-                    dev->CreateShaderResourceView(tex, &vd, &srv);
-                    DmLog("采集尺寸 %ux%u fmt=%d", w, h, (int)td.Format);
-                }
-            }
-            if (tex && srv) ctx->CopyResource(tex, src);
-            src->Release();
-        }
-        res->Release();
-        dup->ReleaseFrame();
-        frames++;
-        return true;
-    }
-    dup->ReleaseFrame();
     return false;
 }
 

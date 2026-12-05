@@ -28,6 +28,8 @@ enum DmAction {
     DM_A_LENS_OUT,       // 畸变 k1 增大          // 头动重新归零（静止时按）
     DM_A_ZERODOF,        // 0DOF 模式开关（背景锁定，窗口延迟跟随）
     DM_A_AUTOCAL,        // 自动标定偏航轴（转 6 秒头，取摆动最大者）
+    DM_A_MONITOR_CYCLE,  // 切换投影屏幕（在非眼镜显示器间循环）
+    DM_A_TOGGLE_PASSTHROUGH, // 切换 6DoF 双目摄像头透视
     DM_A_EXIT,
     DM_A_COUNT
 };
@@ -47,7 +49,8 @@ struct DmSettings {
     int   version;
     int   enabled;              // 桌面模式是否启用（客户端读）
     // [display]
-    int   monitorIndex;         // 采集源：DM 内部枚举序号（0 = 主屏）
+    int   monitorIndex;         // 采集源：DM 内部枚举序号（0 = 主屏，已过滤眼镜屏）
+    wchar_t monitorDevice[64];  // 采集源设备名（如 \\.\DISPLAY1，优先于序号匹配）
     float distance;             // 米
     float scale;                // 尺寸倍率
     float curvature;            // 0..1
@@ -76,11 +79,12 @@ struct DmSettings {
     float distStep;             // 距离步进（米）
     float opacityStep;
     // [background]
-    int   bgMode;               // 0 = 虚拟环境，1 = 摄像头透视
-    int   venvMode;             // 0 = 渐变，1 = 程序化天空，2 = 全景图
+    int   bgMode;               // 0 = 全景/虚拟环境，1 = 渐变天空，2 = 纯黑，3 = 摄像头双目透视
+    int   venvMode;             // 0 = 渐变，1 = 程序化天空，2 = 全景图，3 = 官方 skybox
     wchar_t panoPath[MAX_PATH];
     float bgBrightness;         // 0.2..2
     int   passthroughMirror;    // 透视画面左右镜像
+    float passthroughScale;     // 透视视野缩放（1.0 = 1:1 真实角尺度）
     // [3d]
     int   sbsMode;
     int   imuSource;           // 0 = HID 自研解析，1 = 官方 Hmd.dll getRawPose

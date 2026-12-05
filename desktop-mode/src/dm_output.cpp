@@ -155,6 +155,7 @@ bool DmOutput::Create(ID3D11Device* dev, int monitorIndex, std::string* err, boo
     }
     if (idx < 0 || idx >= (int)mons.size()) { if (err) *err = "找不到眼镜显示器（3200x1600）"; return false; }
     monitorIndex = idx;
+    deviceName = mons[idx].dev;
     RECT r = mons[idx].r;
     w = (uint32_t)(r.right - r.left);
     h = (uint32_t)(r.bottom - r.top);
@@ -276,4 +277,5 @@ void DmOutput::Destroy() {
     if (backTex) { backTex->Release(); backTex = NULL; }
     if (swap) { swap->Release(); swap = NULL; }
     if (hwnd) { DestroyWindow(hwnd); hwnd = NULL; }
+    deviceName.clear();
 }
