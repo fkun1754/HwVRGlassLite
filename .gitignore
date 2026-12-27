@@ -2,5 +2,7 @@
 *.o
 *.obj
 *.log
-*.old-*
+*.old*
 *.bak
+*.dll
+*.onnx

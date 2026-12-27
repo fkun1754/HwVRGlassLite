@@ -23,19 +23,26 @@ void DmHeadYawPitchRoll(const Quat& q, float* yaw, float* pitch, float* roll) {
     (void)u; (void)r;
 }
 
-static DmPose PoseInFront(const Vec3& headPos, const Quat& headRot, const DmSettings& st) {
-    float hy, hp, hr;
-    DmHeadYawPitchRoll(headRot, &hy, &hp, &hr);
-    float pitch = hp + Rad(st.tiltDeg);
-    if (hp > Rad(60)) pitch = Rad(60);
-    if (hp < -Rad(60)) pitch = -Rad(60);
-    Quat q = QuatFromYawPitchRoll(hy, pitch, st.keepLevel ? 0.0f : hr);
+static DmPose PoseOrbitFacingCenter(const Vec3& headPos, float baseYaw, float basePitch, float roll,
+                                    float panX, float panY, float dist, float tiltDeg) {
+    float d = (dist > 0.3f) ? dist : 2.0f;
+    float totalYaw   = baseYaw + atan2f(panX, d);
+    float totalPitch = Clampf(basePitch + atan2f(panY, d) + Rad(tiltDeg), -Rad(70.0f), Rad(70.0f));
+    Quat q = QuatFromYawPitchRoll(totalYaw, totalPitch, roll);
     M4 R = M4FromQuat(q);
     DmPose p;
     p.rot = q;
-    p.pos = headPos + XformDir(R, Vec3(0, 0, -st.distance))
-                     + XformDir(R, Vec3(st.panX, st.panY, 0));
+    p.pos = headPos + XformDir(R, Vec3(0, 0, -d));   // 沿球面环绕，窗口法线始终朝向正中心
     return p;
+}
+
+static DmPose PoseInFront(const Vec3& headPos, const Quat& headRot, const DmSettings& st) {
+    float hy, hp, hr;
+    DmHeadYawPitchRoll(headRot, &hy, &hp, &hr);
+    if (hp > Rad(60)) hp = Rad(60);
+    if (hp < -Rad(60)) hp = -Rad(60);
+    return PoseOrbitFacingCenter(headPos, hy, hp, st.keepLevel ? 0.0f : hr,
+                                 st.panX, st.panY, st.distance, st.tiltDeg);
 }
 
 void DmScene::ResetToHead(const Vec3& headPos, const Quat& headRot) {
@@ -113,8 +120,16 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
     }
 
     if (!st.followMode) {
-        // 悬停：位置和朝向都世界锁定
-        if (!hoverValid) { hover = PoseInFront(headPos, headRot, st); hoverValid = true; }
+        // 悬停：世界锁定，但调节距离/拖动平移时保持以当前锁定朝向为基准，沿球面环绕且始终朝向正中心
+        if (!hoverValid) {
+            if (!shownValid) {
+                float hy, hp, hr;
+                DmHeadYawPitchRoll(headRot, &hy, &hp, &hr);
+                yaw = hy; pitch = Clampf(hp, -Rad(60), Rad(60));
+            }
+            hover = PoseOrbitFacingCenter(headPos, yaw, pitch, 0.0f, panX, panY, st.distance, st.tiltDeg);
+            hoverValid = true;
+        }
         target = hover;
     } else {
         // 跟随（按你的要求）：跟着 IMU 走，但是**延迟/平滑**地跟（防眩晕）。
@@ -124,15 +139,22 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
         DmHeadYawPitchRoll(headRot, &hy, &hp, &hr);
         if (!shownValid) { yaw = hy; pitch = hp; panX = st.panX; panY = st.panY; }
 
-        // 偏移 = 视线中心 - 窗口中心（跟随时把这个偏移驱到 0，窗口中心就压在视线中心上，
-        //    不会像"每次只补一部分"那样越跟越偏）
-        float eYaw = WrapPi(hy - yaw);
-        float ePitch = hp - pitch;
+        // 偏移 = 视角中心 - 窗口实际中心（含 panX/panY/tiltDeg），
+        // 保证头部跟随的触发范围始终严格以视角中心为原点，不会发生整体偏移。
+        float dRef = (st.distance > 0.3f) ? st.distance : 2.0f;
+        float offYaw   = atan2f(panX, dRef);
+        float offPitch = atan2f(panY, dRef) + Rad(st.tiltDeg);
+        float actualYaw   = WrapPi(yaw + offYaw);
+        float actualPitch = Clampf(pitch + offPitch, -Rad(70.0f), Rad(70.0f));
+
+        float eYaw = WrapPi(hy - actualYaw);
+        float ePitch = hp - actualPitch;
         float mag = sqrtf(eYaw * eYaw + ePitch * ePitch);
 
         float trigDeg = st.followRangeDeg > 0.5f ? st.followRangeDeg : 0.5f;
         float trig = Rad(trigDeg);          // 超过这个范围才跟随
-        float hd   = Rad(st.holdDeg);       // 跟到这么近就停
+        float hdDeg = (st.holdDeg > 0.0f && st.holdDeg < 0.8f) ? st.holdDeg : 0.6f;
+        float hd   = Rad(hdDeg);            // 收敛到视角中心 0.6° 内再停，避免停偏
 
         // 头部角速度（settle>0 时用来判断"停稳了没有"）
         float headRate = 0.0f;
@@ -161,18 +183,13 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
             float maxStep = Rad(st.maxFollowDegPerSec) * dt;
             float m2 = sqrtf(dYaw * dYaw + dPitch * dPitch);
             if (m2 > maxStep && m2 > 1e-6f) { float s = maxStep / m2; dYaw *= s; dPitch *= s; }
-            yaw += dYaw;
+            yaw = WrapPi(yaw + dYaw);
             pitch += dPitch;
         }
         pitch = Clampf(pitch, -Rad(75), Rad(75));
 
-        float pitchWithTilt = pitch + Rad(st.tiltDeg);
-        Quat q = QuatFromYawPitchRoll(yaw, pitchWithTilt, st.keepLevel ? 0.0f : hr);
-        M4 R = M4FromQuat(q);
-        target.rot = q;
-        target.pos = headPos
-                   + XformDir(R, Vec3(0, 0, -st.distance))
-                   + XformDir(R, Vec3(panX, panY, 0));
+        target = PoseOrbitFacingCenter(headPos, yaw, pitch, st.keepLevel ? 0.0f : hr,
+                                       panX, panY, st.distance, st.tiltDeg);
     }
 
     // 过渡
@@ -193,45 +210,93 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
 }
 
 // ---------------------------------------------------------------- 网格
-// 局部坐标：x 右，y 上，z 朝观察者
-static void ScreenPointLocal(float tX, float tY, const DmSettings& st, float aspect, Vec3* out) {
-    double d = st.distance > 0.05 ? st.distance : 0.05;
-    // 屏的"世界尺寸"固定（不随距离变化）：越远看起来越小，符合正常透视
-    // 严格按当前采集屏幕分辨率宽高比（aspect = w/h）建网；竖屏（aspect < 1）以长边为基准，
-    // 避免竖屏高度被拉得过大，且横/竖屏始终保持与物理分辨率完全一致的比例。
+// 局部坐标：x 右，y 上，z 朝观察者（pose.pos 已位于观察者正前方 -distance 处，局部中心 z = 0）
+void DmComputeScreenHalfSize(const DmSettings& st, float aspect, float* outHalfW, float* outHalfH) {
+    // 参考距离 2.0m 时，scale=1.0 对应 54° 舒适水平视场角（约 2.04m 宽）
+    // scale ∈ [0.65, 1.45]：0.65 为紧凑悬浮窗（~36°），1.00 为舒适办公（~54°），1.45 为影院巨幕（~73°，不裁边）
     const double kRefDist = 2.0;
-    double a = (aspect > 0.01) ? (double)aspect : 1.0;
-    double base = kRefDist * tan((double)st.fovBaseDeg * 3.14159265358979 / 360.0) * st.scale;
+    const double kRefFovDeg = 54.0;
+    double a = (aspect > 0.1) ? (double)aspect : (16.0 / 9.0);
+    double sc = (st.scale > 0.2f) ? (double)st.scale : 1.0;
+    double base = kRefDist * tan(kRefFovDeg * 3.14159265358979 / 360.0) * sc;
     double halfW, halfH;
     if (a >= 1.0) {
         halfW = base;
         halfH = base / a;
     } else {
-        halfH = base;
-        halfW = base * a;
+        // 竖屏按高度受控缩放，与横屏并排时高度协调
+        halfH = base * 0.72;
+        halfW = halfH * a;
     }
-    // 平面屏：x/y 线性分布
-    double x = halfW * tX;
-    double y = halfH * tY;
-    double z = -d;
-    double c = st.curvature;
-    if (c > 0.002) {
-        // 曲面：双轴圆弧弯折（弧长守恒）——把平面按等弧长卷到半径 Rc 的圆柱/球面上。
-        //   入参 x 是"弧长"，出参 (x', z') 是弧上的点 → 画面不会被拉伸，只有弯曲。
-        double halfDiag = sqrt(halfW * halfW + halfH * halfH);
-        double Rc = halfDiag * 30.0 / c;         // 曲率 20 → 1.5×半对角；曲率 1 → 30×（不卷折）
-        double ax = x / Rc, ay = y / Rc;
-        x = Rc * sin(ax);
-        y = Rc * sin(ay);
-        z = -d + 0.5 * Rc * ((1.0 - cos(ax)) + (1.0 - cos(ay)));
+    if (outHalfW) *outHalfW = (float)halfW;
+    if (outHalfH) *outHalfH = (float)halfH;
+}
+
+static void ScreenPointLocal(float tX, float tY, const DmSettings& st, float aspect,
+                             float arcOffsetMeters, float totalHalfWForCurv, float yOffsetMeters,
+                             Vec3* out, bool tiltVert = false) {
+    double d = (st.distance >= 0.5f) ? (double)st.distance : 2.0;
+    float hwF = 0, hhF = 0;
+    DmComputeScreenHalfSize(st, aspect, &hwF, &hhF);
+    double halfW = hwF, halfH = hhF;
+    (void)totalHalfWForCurv;
+
+    double lxRaw = halfW * (double)tX;
+    double lyRaw = halfH * (double)tY;
+    double rV = (d > 0.5) ? d : 0.5;
+
+    // 1) 在屏幕自身局部系 (lx, lyRaw, lz) 中生成完全对称、无形变的直立曲面/平面面板
+    double cPct = (st.curvature < 0.0f) ? 0.0 : ((st.curvature > 100.0f) ? 1.0 : (double)st.curvature * 0.01);
+    double lx = lxRaw;
+    double lz = 0.0;
+    double Rc = rV;
+    if (cPct > 0.002) {
+        Rc = rV / cPct;
+        double a = lxRaw / Rc;
+        lx = Rc * sin(a);
+        lz = Rc * (1.0 - cos(a));     // 正 Z 朝向观察者
     }
+
+    // 2) 上下整圈屏幕绕观察者中心 (0, 0, rV) 做纯刚体俯仰旋转：
+    //    正视该屏时与主屏几何完全等价，彻底消除四角上翘/梯形形变与侧倾；
+    //    中间水平一圈 (tiltVert=false) 保持完全竖直对齐。
+    double px = lx;
+    double py = (double)yOffsetMeters + lyRaw;
+    double pz = lz;
+    if (tiltVert && fabs((double)yOffsetMeters) > 0.02) {
+        double phi = (double)yOffsetMeters / rV;
+        if (phi > 1.05) phi = 1.05;
+        if (phi < -1.05) phi = -1.05;
+        double cPhi = cos(phi);
+        double sPhi = sin(phi);
+        double zRel = lz - rV;
+        py = lyRaw * cPhi - zRel * sPhi;
+        pz = rV + lyRaw * sPhi + zRel * cPhi;
+    }
+
+    // 3) 再按水平弧长 arcOffsetMeters 绕圆柱中心轴 (0, y, Rc) 做纯刚体偏航旋转（平面模式直接平移 X）
+    //    当 tiltVert=false 时，此步与同心圆柱公式数学上完全恒等；
+    //    当 tiltVert=true 时，上下整圈任意水平位置的副屏都无侧倾、无形变地朝向视角中心。
+    double x = px + (double)arcOffsetMeters;
+    double y = py;
+    double z = pz;
+    if (cPct > 0.002) {
+        double yawC = (double)arcOffsetMeters / Rc;
+        double cY = cos(yawC);
+        double sY = sin(yawC);
+        double zc = Rc - pz;
+        x = px * cY + zc * sY;
+        z = Rc - (zc * cY - px * sY);
+    }
+
     out->x = (float)x;
     out->y = (float)y;
     out->z = (float)z;
 }
 
 void DmBuildScreenMesh(const DmSettings& st, const DmPose& pose, float aspect,
-                       std::vector<DmVert>* out) {
+                       std::vector<DmVert>* out, float arcOffsetMeters,
+                       float totalHalfWForCurv, float yOffsetMeters, bool tiltVert) {
     out->clear();
     const int N = 64;
     M4 R = M4FromQuat(pose.rot);
@@ -241,7 +306,7 @@ void DmBuildScreenMesh(const DmSettings& st, const DmPose& pose, float aspect,
         for (int j = 0; j < 2; j++) {
             float tY = (j == 0) ? 1.0f : -1.0f;
             Vec3 local;
-            ScreenPointLocal(tX, tY, st, aspect, &local);
+            ScreenPointLocal(tX, tY, st, aspect, arcOffsetMeters, totalHalfWForCurv, yOffsetMeters, &local, tiltVert);
             grid[j][i] = pose.pos + XformDir(R, local);
         }
     }
@@ -280,11 +345,11 @@ void DmBuildCursorQuad(const DmSettings& st, const DmPose& pose, float aspect,
     float tX = u * 2.0f - 1.0f;
     float tY = 1.0f - v * 2.0f;
     Vec3 local;
-    ScreenPointLocal(tX, tY, st, aspect, &local);
+    ScreenPointLocal(tX, tY, st, aspect, 0.0f, 0.0f, 0.0f, &local);
     Vec3 center = pose.pos + XformDir(R, local);
     // 切线（沿曲面）
     Vec3 l2;
-    ScreenPointLocal(tX + 0.002f, tY, st, aspect, &l2);
+    ScreenPointLocal(tX + 0.002f, tY, st, aspect, 0.0f, 0.0f, 0.0f, &l2);
     Vec3 tangent = (pose.pos + XformDir(R, l2)) - center;
     if (tangent.Len() < 1e-6f) tangent = Vec3(1, 0, 0);
     tangent = tangent.Norm();

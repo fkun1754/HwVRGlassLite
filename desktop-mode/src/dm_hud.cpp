@@ -106,8 +106,8 @@ void DmHud::Rebuild(ID3D11Device* dev, ID3D11DeviceContext* ctx, const DmHudData
 
     HFONT f = MakeFont(fontPx);
     HFONT fTitle = MakeFont(fontPx + 2);
-    const unsigned kBox = 0x1A1F2A;        // 面板底色
-    const unsigned kBoxMask = 190;
+    const unsigned kBox = 0x1A1F2A;        // 面板底色（半透明不遮挡桌面）
+    const unsigned kBoxMask = 105;
     const unsigned kText = 0xE8EEF7;
     const unsigned kTextDim = 0x9FB0C6;
     const unsigned kTitle = 0x7FD4FF;
@@ -163,7 +163,7 @@ void DmToast::Rebuild(ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::ws
     GdiCtx g;
     if (!g.Create((int)w, (int)h)) { g.Destroy(); return; }
     g.Clear(0x000000, 0);
-    g.FillBox(4, 4, (int)w - 8, (int)h - 8, 0x1A1F2A, 210);
+    g.FillBox(4, 4, (int)w - 8, (int)h - 8, 0x1A1F2A, 115);
     HFONT f = MakeFont(fontPx);
     g.Text(24, (int)h / 2 - fontPx, text.c_str(), 0xFFFFFF, f, (int)w - 48);
     DeleteObject(f);

@@ -42,9 +42,14 @@ struct DmScene {
     DmPose Update(float dt, const Vec3& headPos, const Quat& headRot, const DmSettings& st, bool modeChanged);
 };
 
-// 生成桌面曲面网格（世界坐标）
+// 生成单屏或多屏共享圆柱弧面网格（世界坐标）
+// arcOffsetMeters: 该屏中心沿水平弧面的偏移（米，0=居中）
+// totalHalfWForCurv: 多屏总半宽（米，0=按单屏半宽计算曲率半径）
+void DmComputeScreenHalfSize(const DmSettings& st, float aspect, float* outHalfW, float* outHalfH);
 void DmBuildScreenMesh(const DmSettings& st, const DmPose& pose, float aspect,
-                       std::vector<DmVert>* out);
+                       std::vector<DmVert>* out, float arcOffsetMeters = 0.0f,
+                       float totalHalfWForCurv = 0.0f, float yOffsetMeters = 0.0f,
+                       bool tiltVert = false);
 // 生成一个贴在某位姿上的平面四边形（HUD 用）
 void DmBuildFlatQuad(const DmPose& pose, float w, float h, std::vector<DmVert>* out);
 // 光标：贴在桌面曲面上的小方块

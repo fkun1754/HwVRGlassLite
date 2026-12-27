@@ -52,6 +52,20 @@ float4 PSQuad(VSOut i) : SV_TARGET
         float3 lo = lin * 12.92;
         float3 hi = 1.055 * pow(saturate(lin), 1.0 / 2.4) - 0.055;
         c.rgb = (lin <= 0.0031308) ? lo : hi;
+    } else if (gP.w > 0.01) {
+        // 5-tap Contrast Adaptive Sharpening (CAS)：提升小字清晰度同时避免白边振铃
+        float tw = 1.0, th = 1.0;
+        gTex.GetDimensions(tw, th);
+        float2 st = float2(1.0 / max(tw, 1.0), 1.0 / max(th, 1.0));
+        float3 n = gTex.Sample(gSamp, uv + float2(0.0, -st.y)).rgb;
+        float3 s = gTex.Sample(gSamp, uv + float2(0.0,  st.y)).rgb;
+        float3 w = gTex.Sample(gSamp, uv + float2(-st.x, 0.0)).rgb;
+        float3 e = gTex.Sample(gSamp, uv + float2( st.x, 0.0)).rgb;
+        float3 mn = min(c.rgb, min(min(n, s), min(w, e)));
+        float3 mx = max(c.rgb, max(max(n, s), max(w, e)));
+        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+        float3 wt = sqrt(amp) * (-0.16 * saturate(gP.w));
+        c.rgb = saturate((c.rgb + (n + s + w + e) * wt) / (1.0 + 4.0 * wt));
     }
     if (gP.z > 0.5) c.a = 1.0;                             // 桌面画面恒不透明，不受 DWM alpha=0 影响
     // 指针已合成进桌面：在桌面 UV 空间里叠加，跟着曲面一起弯
@@ -83,6 +97,7 @@ float4 PSBlit(BgOut i) : SV_TARGET
 {
     float2 c = i.ndc;                       // -1..1
     float2 s;
+    float mask = 1.0;
     if (gLens3.z > 0.5) {
         // 官方 HWVR::HallidayDistortMesh 模型：r² 的五次多项式
         //   q = 面板坐标(米) / d        f = k0 + k1*r2 + k2*r2² + ... + k5*r2⁵
@@ -90,10 +105,10 @@ float4 PSBlit(BgOut i) : SV_TARGET
         float kk = 0.0192 / gLens2.w;       // 半面板 0.0192 m / d
         float2 q = c * kk;
         float r2o = dot(q, q);
-        if (r2o > 1.0) r2o = 1.0;                   // 圆外按圆边处理，避免抹黑背景
-        float fo = gLens3.x + r2o * (gLens.x + r2o * (gLens.y + r2o * (gLens2.x + r2o * (gLens2.y + r2o * gLens2.z))));
+        mask *= 1.0 - smoothstep(0.985, 1.02, r2o); // 圆外平滑过渡到纯黑，消除边缘涂抹
+        float r2c = min(r2o, 1.0);
+        float fo = gLens3.x + r2c * (gLens.x + r2c * (gLens.y + r2c * (gLens2.x + r2c * (gLens2.y + r2c * gLens2.z))));
         s = fo * q / gLens3.y * gLens.z;    // gLens.z = 1/额外缩放
-        s = clamp(s, -1.0, 1.0);            // 采样点夹在画面内（边缘拉伸，不动背景）
     } else {
         float r2 = dot(c, c);
         float f = 1.0 + gLens.x * r2 + gLens.y * r2 * r2;
@@ -108,8 +123,10 @@ float4 PSBlit(BgOut i) : SV_TARGET
     if (gEye.y > 0.5) q.y = -q.y;            // 上下镜像
     q.x += gEye.z; q.y += gEye.w;            // 像素级微调（归一化）
     float2 uv = float2(q.x * 0.5 + 0.5, 1.0 - (q.y * 0.5 + 0.5));
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return float4(0, 0, 0, 1);
-    return gTex.Sample(gSamp, uv);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || mask <= 0.001) return float4(0, 0, 0, 1);
+    float edge = saturate(min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)) * 80.0);
+    float4 col = gTex.Sample(gSamp, uv);
+    return float4(col.rgb * (mask * edge), 1.0);
 }
 
 float4 PSBg(BgOut i) : SV_TARGET
@@ -189,9 +206,10 @@ cbuffer PassCB : register(b1)
     float4 gCam2;   // camR row 2 (xyz), mirrorX (w)
     float4 gIntr;   // fx, fy, cx, cy
     float4 gDist;   // k0, k1, k3, k4
+    float4 gExtra;  // x = invGamma (1/1.5)
 };
 
-// ---- 6DoF 双目透视着色器：3DoF ATW + IPD 重投影 + 官方立体校正 + FTheta 鱼眼采样 ----
+// ---- 6DoF 双目透视着色器：3DoF ATW + IPD 重投影 + Bouguet 立体校正 + FTheta 鱼眼采样 + Gamma 1.5 ----
 float4 PSPass(BgOut i) : SV_TARGET
 {
     float rx = i.ndc.x * gAtw0.w;
@@ -224,7 +242,8 @@ float4 PSPass(BgOut i) : SV_TARGET
     float edge = saturate(min(min(su, 1.0 - su), min(sv, 1.0 - sv)) * 40.0);
     float uTex = gCam1.w + clamp(su, 0.001, 0.999) * 0.5;
     float yVal = gTex.Sample(gSamp, float2(uTex, sv)).r;
-    float lum = saturate(yVal * gCam0.w) * edge;
+    float lin = saturate(yVal * gCam0.w);
+    float lum = pow(max(lin, 1e-5), gExtra.x) * edge;
     return float4(lum, lum, lum, 1.0);
 }
 )";
@@ -238,6 +257,7 @@ struct DmPassCB {
     float cam2[4];
     float intr[4];
     float dist[4];
+    float extra[4];
 };
 
 struct DmCB {
@@ -326,7 +346,8 @@ bool DmGfx::Create(const std::string& shaderSrc, std::string* err) {
 
     D3D11_SAMPLER_DESC sd; ZeroMemory(&sd, sizeof(sd));
     sd.Filter = D3D11_FILTER_ANISOTROPIC;
-    sd.MaxAnisotropy = 8;
+    sd.MaxAnisotropy = 16;
+    sd.MipLODBias = -0.35f;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
@@ -576,6 +597,8 @@ void DmGfx::DrawPassthrough(ID3D11ShaderResourceView* camSrv, const DmPassParams
     c.cam2[0] = params.camR[2][0]; c.cam2[1] = params.camR[2][1]; c.cam2[2] = params.camR[2][2]; c.cam2[3] = params.mirrorX;
     memcpy(c.intr, params.intr, sizeof(c.intr));
     memcpy(c.dist, params.dist, sizeof(c.dist));
+    float gm = (params.gamma > 0.1f && params.gamma < 5.0f) ? params.gamma : 1.5f;
+    c.extra[0] = 1.0f / gm; c.extra[1] = 0.0f; c.extra[2] = 0.0f; c.extra[3] = 0.0f;
 
     D3D11_MAPPED_SUBRESOURCE ms;
     if (SUCCEEDED(ctx->Map(cbPass, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
@@ -667,7 +690,34 @@ void DmGfx::DrawQuad(const DmVert* verts, int n, ID3D11ShaderResourceView* srv, 
     c.rayX[0] = c.rayX[1] = c.rayX[2] = c.rayX[3] = 0;
     c.rayY[0] = c.rayY[1] = c.rayY[2] = c.rayY[3] = 0;
     c.fwd[0] = c.fwd[1] = c.fwd[2] = c.fwd[3] = 0;
-    c.p[0] = 1; c.p[1] = g_surfLinear; c.p[2] = g_surfOpaque; c.p[3] = 0;
+    c.p[0] = 1; c.p[1] = g_surfLinear; c.p[2] = g_surfOpaque; c.p[3] = g_surfSharp;
+    if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        memcpy(ms.pData, &c, sizeof(c));
+        ctx->Unmap(cb, 0);
+    }
+    ctx->Draw((UINT)n, 0);
+}
+
+void DmGfx::DrawSolid(const DmVert* verts, int n, float r, float g, float b, float a) {
+    if (!verts || n <= 0) return;
+    if (n > 16384) n = 16384;
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(ctx->Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
+    memcpy(ms.pData, verts, sizeof(DmVert) * n);
+    ctx->Unmap(vb, 0);
+    UINT stride = sizeof(DmVert), offset = 0;
+    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    ctx->IASetInputLayout(layout);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(vsQuad, NULL, 0);
+    ctx->PSSetShader(psQuad, NULL, 0);
+    ctx->OMSetBlendState(blendAlpha, NULL, 0xFFFFFFFF);
+    DmCB c;
+    ZeroMemory(&c, sizeof(c));
+    memcpy(c.vp, g_vp, sizeof(c.vp));
+    c.tint[0] = r; c.tint[1] = g; c.tint[2] = b; c.tint[3] = a;
+    c.uv[0] = -1.0f; c.uv[1] = -1.0f; c.uv[2] = -1.0f; c.uv[3] = -1.0f;
+    c.p[0] = 1.0f;
     if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
         memcpy(ms.pData, &c, sizeof(c));
         ctx->Unmap(cb, 0);
@@ -681,9 +731,10 @@ void DmGfx::EndEye() {
 
 void DmGfx::SetCursorTexture(ID3D11ShaderResourceView* srv) { g_curSrv = srv; }
 
-void DmGfx::SetSurfaceMode(bool opaqueSource, bool linearToSrgb) {
+void DmGfx::SetSurfaceMode(bool opaqueSource, bool linearToSrgb, float sharpness) {
     g_surfOpaque = opaqueSource ? 1.0f : 0.0f;
     g_surfLinear = linearToSrgb ? 1.0f : 0.0f;
+    g_surfSharp  = sharpness;
 }
 
 void DmGfx::SetCursorRect(float u0, float v0, float u1, float v1) {

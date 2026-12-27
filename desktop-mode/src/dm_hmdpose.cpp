@@ -3,25 +3,53 @@
 #include "dm_log.h"
 #include <stdio.h>
 #include <cmath>
+#include <string>
+#include <vector>
 
 typedef void* (*PFN_Create)();
 typedef void* (*PFN_Pose)(void* out);
 typedef void  (*PFN_Void)();
 
-static const wchar_t* kCandidates[] = {
-    L"C:\\Program\\HwPCVR Assistant\\pcCastScreen",
-    L"C:\\Program Files\\HwVRGlassLite\\steamVRDriver\\huaweiVR\\bin\\win64",
-    NULL
-};
+// 候选目录：全部由运行环境推导，不写死任何个人安装路径
+static std::vector<std::wstring> BuildHmdCandidates() {
+    std::vector<std::wstring> v;
+    std::wstring exe = DmExeDir();
+    // 1) 随客户端安装的驱动目录（desktop-mode 在安装根目录下一级）
+    v.push_back(exe + L"\\..\\steamVRDriver\\huaweiVR\\bin\\win64");
+    v.push_back(exe + L"\\steamVRDriver\\huaweiVR\\bin\\win64");
+    // 2) 注册表记录的客户端 / 官方助手安装目录
+    const wchar_t* keys[] = { L"SOFTWARE\\HwVRGlassLite", L"SOFTWARE\\WOW6432Node\\HwVRGlassLite" };
+    for (int k = 0; k < 2; k++) {
+        wchar_t buf[MAX_PATH] = {0}; DWORD sz = sizeof(buf);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, keys[k], L"InstallPath", RRF_RT_REG_SZ, NULL, buf, &sz) == ERROR_SUCCESS && buf[0])
+            v.push_back(std::wstring(buf) + L"\\steamVRDriver\\huaweiVR\\bin\\win64");
+    }
+    // 3) 官方 PC 助手常见位置（盘符不固定：枚举所有固定盘）
+    wchar_t drives[256] = {0};
+    DWORD n = GetLogicalDriveStringsW(255, drives);
+    for (wchar_t* d = drives; n && *d; d += wcslen(d) + 1) {
+        if (GetDriveTypeW(d) != DRIVE_FIXED) continue;
+        std::wstring r = d;
+        v.push_back(r + L"Program\\HwPCVR Assistant\\pcCastScreen");
+        v.push_back(r + L"Program Files\\HwPCVR Assistant\\pcCastScreen");
+        v.push_back(r + L"Program Files (x86)\\HwPCVR Assistant\\pcCastScreen");
+        v.push_back(r + L"Program Files\\HwVRGlassLite\\steamVRDriver\\huaweiVR\\bin\\win64");
+        v.push_back(r + L"Program\\HwVRGlassLite\\steamVRDriver\\huaweiVR\\bin\\win64");
+    }
+    return v;
+}
 
 bool DmHmdPose::Start() {
     DmLog("姿态源：开始加载官方 Hmd.dll");
     if (dll) return true;
     wchar_t dir[MAX_PATH] = {0};
-    for (int i = 0; kCandidates[i]; i++) {
-        wchar_t probe[MAX_PATH];
-        swprintf(probe, MAX_PATH, L"%ls\\Hmd.dll", kCandidates[i]);
-        if (GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) { wcscpy(dir, kCandidates[i]); break; }
+    std::vector<std::wstring> cands = BuildHmdCandidates();
+    for (size_t i = 0; i < cands.size(); i++) {
+        std::wstring probe = cands[i] + L"\\Hmd.dll";
+        if (GetFileAttributesW(probe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wcsncpy(dir, cands[i].c_str(), MAX_PATH - 1);
+            break;
+        }
     }
     if (!dir[0]) { DmLog("姿态源：官方 Hmd.dll 没找到"); return false; }
 

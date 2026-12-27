@@ -50,10 +50,11 @@ struct DmSettings {
     int   enabled;              // 桌面模式是否启用（客户端读）
     // [display]
     int   monitorIndex;         // 采集源：DM 内部枚举序号（0 = 主屏，已过滤眼镜屏）
-    wchar_t monitorDevice[64];  // 采集源设备名（如 \\.\DISPLAY1，优先于序号匹配）
-    float distance;             // 米
-    float scale;                // 尺寸倍率
-    float curvature;            // 0..1
+    wchar_t monitorDevice[64];  // 单屏兜底设备名（如 \\.\DISPLAY1）
+    wchar_t selectedMonitors[256]; // 多屏勾选列表，用 '|' 分隔（如 \\.\DISPLAY1|\\.\DISPLAY2），空=默认主屏
+    float distance;             // 米（1.0 ~ 4.0，默认 1.8）
+    float scale;                // 尺寸倍率（0.6 ~ 2.2，默认 1.0）
+    float curvature;            // 曲面百分比（0 ~ 100，默认 25）
     float opacity;              // 0.1..1
     float tiltDeg;              // 下倾角 0..15
     int   keepLevel;            // 1 = 忽略头部 roll，桌面保持水平
@@ -81,10 +82,16 @@ struct DmSettings {
     // [background]
     int   bgMode;               // 0 = 全景/虚拟环境，1 = 渐变天空，2 = 纯黑，3 = 摄像头双目透视
     int   venvMode;             // 0 = 渐变，1 = 程序化天空，2 = 全景图，3 = 官方 skybox
+    int   lastBgMode;           // 上次使用的非透视背景 mode（用于透视/背景来回切换）
+    int   lastVenvMode;         // 上次使用的非透视背景 venv
     wchar_t panoPath[MAX_PATH];
     float bgBrightness;         // 0.2..2
     int   passthroughMirror;    // 透视画面左右镜像
     float passthroughScale;     // 透视视野缩放（1.0 = 1:1 真实角尺度）
+    float passthroughDistMm;    // 透视眼位重投影会聚距离（mm，默认 1300 ≈ 官方 0.012 UV）
+    float passthroughCapMs;     // 透视 ATW 采集延迟（ms，默认 42 = 29.8+USB缓冲）
+    float passthroughPredMs;    // 透视 ATW 前向预测（ms，默认 14）
+    float passthroughPitchDeg;  // 透视公共俯仰角微调（°，正=下压视角校正朝上，默认 15）
     // [3d]
     int   sbsMode;
     int   imuSource;           // 0 = HID 自研解析，1 = 官方 Hmd.dll getRawPose
@@ -117,6 +124,7 @@ struct DmSettings {
     float oeStillSpeed;        // 阈值（度/秒）：低于它=静止（重滤波），高于它=在动（轻滤波）
     float oeMoveCutoff;        // 转动时的截止频率（Hz）：轻滤波，只抹掉 IMU 离散跳变
     float superres;            // 画面超分倍数（1.0 ~ 2.0）：眼睛离屏渲染分辨率倍数
+    float sharpness;           // 桌面画面锐化强度（0.0 ~ 1.0，默认 0.35，CAS 对比自适应锐化）
     float panX, panY;          // 桌面窗口平移（米）
     int   panoKind;            // 背景图类型：0=360 2D 1=180 2D 2=360 立体 3=180 立体
     float followRangeDeg;      // 跟随触发范围（度）：窗口中心偏离视线超过它才回中
@@ -129,6 +137,25 @@ struct DmSettings {
     float parallax;             // 像素级视差微调（-0.05..0.05 UV）
     // [imu] 头姿（6DoF 套件 IMU）
     int   imuEnabled;           // 0 = 不启用头动（桌面固定在正前方）
+    int   dofMode;              // 0 = 自动 6DoF（兼容回退 3DoF）, 1 = 仅 3DoF
+    int   handMode;             // 0 = 关闭, 1 = 6DoF 手柄射线, 2 = 头手交互 (头瞄+手势), 3 = 3DoF 手柄射线 (CF20)
+    // [ctrl_bind] 6DoF 手柄自定义按键映射（0=无 1=3D合成轮转 2=透视/背景切换 3=重置定位 4=鼠标右键 5=显示/隐藏桌面 6=跟随/悬停切换 7=鼠标左键 8=系统音量+ 9=系统音量-）
+    int   ctrlGripMod;          // 1 = 握持键按住相当于 Ctrl+Alt（移屏 + 摇杆调距离/大小）
+    int   ctrlTrigger;          // 默认 7 (鼠标左键，扳机键可自定义)
+    int   ctrlStickClick;       // 默认 1 (3D 合成轮转)
+    int   ctrlMenuClick;        // 默认 2 (透视/背景切换，短按)
+    int   ctrlHomeLong;         // 默认 3 (左右菜单键/Home 键长按 0.75s 重置定位)
+    int   ctrlSecondary;        // 默认 4 (鼠标右键，B/Y 键)
+    int   ctrlPrimary;          // 默认 0 (无，A/X 键可自定义)
+    // [cf20_bind] 3DoF 手柄 (CF20) 自定义按键映射（同上 0..9 动作编码）
+    int   cf20Trigger;          // 默认 7 (鼠标左键)
+    int   cf20PadClick;         // 默认 7 (鼠标左键)
+    int   cf20Back;             // 默认 4 (鼠标右键)
+    int   cf20Home;             // 默认 3 (重置定位)
+    int   cf20VolUp;            // 默认 8 (系统音量+)
+    int   cf20VolDown;          // 默认 9 (系统音量-)
+    // [cf20] 3DoF 蓝牙手柄手动绑定 MAC（空=自动发现）
+    wchar_t cf20TargetMac[32];
     int   imuMap;               // 轴映射预设
     float gyroScale;            // LSB/(°/s)
     float accelScale;           // LSB/g
@@ -151,6 +178,7 @@ struct DmSettings {
     int   exclusive;            // 1 = 独占全屏直出（绕过 DWM 合成）
     // [hotkeys]
     DmHotkey hk[DM_A_COUNT];
+    int   dragMods;             // 按住该修饰键拖动任务栏移动桌面窗口（默认 DMK_CTRL | DMK_ALT）
 };
 
 // 动作元信息（名字 / 中文名 / 是否连续动作）

@@ -1,32 +1,35 @@
 # HwVRGlassLite
 
-华为 VR Glass（CV10）的轻量级 Windows 客户端：替代官方 PC 助手做日常管理，自带**桌面模式**，并提供震动补丁、驱动模式切换和手柄姿态修正。
+华为 VR Glass（CV10）的轻量级 Windows 客户端：替代官方 PC 助手做日常管理，全兼容 **6DoF 与 3DoF** 两类设备，内置独立**桌面模式**、多方式空间交互、双目透视、震动补丁、驱动模式切换与手柄姿态修正。
 
 > 纯 AI 构建项目（DeepSeek V4.1 Flash + DSH）。
 
 ## 功能
 
-- **桌面模式（3DOF）**：不启动 SteamVR，把 Windows 桌面直接画进眼镜，能跟随头部、也能悬停在空间里
-  - 曲面 / 透明度 / 距离 / 大小可调，桌面可平移、可回中，支持多显示器切换
-  - 6DoF 套件双目摄像头透视（GPU 实时鱼眼立体校正 + 3DoF ATW 稳像 + `Ctrl+Alt+P` 快捷开关）
-  - 静止防抖（速度自适应滤波），拿起或快速点头后自动重置朝向
-- **3D 显示**：左右并排（半宽 / 全宽）、上下并排
-- 原厂驱动 ⇄ 补丁驱动一键切换（切换前自动询问并关闭 SteamVR / Steam）
-- 震动模式：透传 / 翻译 / 静音（补丁驱动生效）
-- 手柄姿态微调（旋转）
-- 与官方助手共存：切补丁时临时改名屏蔽，切回原厂自动恢复
-- SteamVR 原生透视、原生亮度调节
+- **6DoF & 3DoF 全兼容**：自动检测 6DoF 套件并在无 6DoF 套件时无缝回退至 3DoF，覆盖 3DoF 与 6DoF 两类华为 VR Glass 设备
+- **桌面模式**：无需启动 SteamVR 即可将 Windows 多屏桌面直接投射进头显
+  - 支持跟随 / 悬停、曲面 / 距离 / 大小 / 透明度调节、桌面平移与回中、多显示器与虚拟屏管理
+  - 支持 3D 显示：左右并排（半宽 / 全宽）、上下并排
+  - 静止防抖（速度自适应滤波）与快速点头触发重置朝向
+- **多方式空间交互**：支持按下对应手柄按键自动切换交互模式
+  - **6DoF 双手柄**：3D 手柄模型与射线、握持抓取移动 / 推拉调距与缩放、全按键自定义
+  - **3DoF 蓝牙手柄（CF20）**：内置蓝牙配对、3D 模型与射线、触控板顺滑滚轮、全按键自定义
+  - **头手交互**：头部小白点准星（防抖与静置自动隐藏）+ 双目裸手捏合手势与 21 关节 3D 骨架
+- **透视与 VR 模式**
+  - 桌面模式与 SteamVR 模式采用同源 D3D11 GPU 鱼眼立体校正透视管线（8.4° 仰俯校准、AGC 曝光优化、Gamma 1.5 色调），支持 `Ctrl+Alt+P` 一键在透视与上次背景之间切换
+  - 原厂驱动 ⇄ 补丁驱动一键切换（切换前自动询问并关闭 SteamVR / Steam），与官方助手共存（切补丁时临时屏蔽，切回原厂自动恢复）
+  - 震动模式（透传 / 翻译 / 静音）、手柄姿态微调、原生亮度调节、VR 视角截图与录屏
 
 ## 构建
 
-只依赖 MinGW-w64（g++ / windres），静态链接，无第三方运行库依赖。
+只依赖 MinGW-w64（g++ / windres），静态链接，无第三方运行库依赖（可选光学手部追踪通过运行时动态加载 `models\onnxruntime.dll` 实现，缺失时自动静默禁用）。
 
 ```powershell
 .\build.ps1                    # 客户端 HwVRGlassLite.exe
 cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 ```
 
-桌面模式需要与客户端同目录部署：客户端目录下建 `desktop-mode\`，把 `HwVRDesktop.exe`、`desktop_mode.ini` 放进去，客户端点「启动桌面模式」即可。
+桌面模式与客户端同目录部署：在客户端目录下建立 `desktop-mode\`，放入 `HwVRDesktop.exe`、`desktop_mode.ini`（以及可选的 `models\` 目录），在客户端点击「启动桌面模式」即可。
 
 ## 下载 / 安装
 
@@ -34,7 +37,7 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 - 新装默认目录：`C:\Program Files\HwVRGlassLite`；
 - 已安装过：沿用注册表 `HKLM\SOFTWARE\HwVRGlassLite\InstallPath` 记录的目录覆盖升级；
-- 安装后打开客户端 → 高级设置 → 切换到补丁模式 → 启动 VR。
+- 安装后打开客户端 → 设备与驱动 → 切换到补丁模式 → 启动 VR，或直接进入桌面投屏。
 
 ## 说明
 
@@ -44,6 +47,8 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 ## 更新日志
 
+- 1.6.0 全面兼容 6DoF 与 3DoF（自动检测 6DoF 套件并无缝回退 3DoF）；新增 6DoF 双手柄交互（3D 模型、握持抓取移动/推拉调距与缩放、全按键自定义）、CF20 3DoF 蓝牙手柄支持（内置配对、3D 模型与射线、触控板滚轮、全按键自定义）及头手交互（防抖/静置隐藏头瞄准星 + 双目裸手捏合与 21 关节骨架），支持按键自动切换交互模式；透视管线升级 8.4° 仰俯校准、AGC 曝光优化与一键切换上次背景；新增 VR 视角截图/录屏与客户端四分页重构
+- 1.5.4 桌面模式与 SteamVR 透视移植官方 GAAVST3 核心管线（Bouguet 共面立体校正消垂直视差、修正眼位会聚方向并对齐官方 +0.012 UV、官方 Gamma 1.5 色调曲线、桌面端无滞后原始头姿 + 到达节拍拟合 + 前向预测 ATW）
 - 1.5.3 桌面模式适配 6DoF 双目摄像头透视（GPU 实时鱼眼去畸变、立体校正、IPD 重投影、平滑 AGC 与 3DoF ATW；控制面板切换 + `Ctrl+Alt+P` 一键开关）；将自动重置改为「快速点头触发重置」
 - 1.5.2 修复部分显示器采集为线性浮点格式（fmt=10）导致桌面发黑；优化采集同步与帧排队延迟；修复修改设置时误重建采集
 - 1.5.1 修复桌面模式纯黑背景无效；新增多屏投影管理（控制面板选择 + `Ctrl+Alt+N` 快捷键切换，忽略眼镜屏幕并保持真实分辨率比例）
@@ -58,10 +63,17 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 ## English
 
-A lightweight Windows client for Huawei VR Glass (CV10). It replaces the official PC assistant for day-to-day control, ships a **desktop mode**, and adds a haptic patch, driver mode switching and controller pose correction.
+A lightweight Windows client for Huawei VR Glass (CV10) supporting both **6DoF and 3DoF** headsets (auto-detects the 6DoF kit and seamlessly falls back to 3DoF when absent). It replaces the official PC assistant for day-to-day management and provides a standalone **desktop mode**, spatial interaction, stereo passthrough, haptic patching, driver switching, and controller pose tuning.
 
-Features: **desktop mode (3DOF)** — renders the Windows desktop into the glasses without SteamVR, with head-follow or world-locked window placement, adjustable curvature / opacity / distance / size, and automatic recenter; **3D output** — side-by-side (half/full) and top-bottom; one-click factory/patch driver switching (asks before closing SteamVR/Steam); haptic modes (passthrough / translate / mute); controller pose tuning; coexistence with the official assistant; SteamVR native passthrough and native brightness control.
+### Highlights (v1.6.0)
 
-Build with MinGW-w64: `.\build.ps1` for the client, `desktop-mode\build.ps1` for the desktop renderer. The repository source does not include Huawei proprietary driver binaries or the installer; download the package from Releases. Only use it with hardware you own.
+- **6DoF & 3DoF Compatibility**: Automatically detects the 6DoF kit and seamlessly falls back to 3DoF, covering both 6DoF and 3DoF Huawei VR Glass setups.
+- **Desktop Mode**: Projects Windows multi-monitor desktops directly into the headset without launching SteamVR — head-follow or world-locked placement, adjustable curvature / distance / size / opacity, SBS & Top-Bottom 3D display, stationary anti-jitter filtering, and quick nod-to-recenter.
+- **Spatial Interaction**: Supports **6DoF dual controllers** (3D models, grip-to-grab move/push-pull distance & scaling, full button remapping), **CF20 3DoF Bluetooth controller** (built-in Bluetooth pairing, 3D model & ray, smooth touchpad scrolling, full button remapping), and **head/hand interaction** (stabilized auto-hiding gaze reticle + optical bare-hand 21-joint skeleton & pinch), with automatic mode switching on controller button press.
+- **Passthrough & VR Mode**: Unified D3D11 GPU fisheye stereo-rectified passthrough pipeline shared across Desktop and SteamVR modes (8.4° pitch calibration, AGC exposure tuning, Gamma 1.5 tone curve, one-key toggle with previous background); one-click factory/patch driver switching, haptic modes (passthrough / translate / mute), controller pose tuning, native brightness control, VR view screenshot/recording, and coexistence with the official assistant.
+
+### Build & Install
+
+Build with MinGW-w64: `.\build.ps1` for `HwVRGlassLite.exe` and `cd desktop-mode; .\build.ps1` for `HwVRDesktop.exe` (statically linked; optional optical hand tracking dynamically loads `models\onnxruntime.dll` at runtime). The repository source does not include Huawei proprietary driver binaries or the installer; download the full package from [Releases](https://github.com/fkun1754/HwVRGlassLite/releases) and only use it with hardware you own.
 
 Pure-AI-built project (DeepSeek V4.1 Flash + DSH).

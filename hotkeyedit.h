@@ -156,7 +156,11 @@ static LRESULT CALLBACK HotkeyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id == IDC_HK_LIST && code == LBN_SELCHANGE) {
             g_hkSel = (int)SendDlgItemMessageW(h, IDC_HK_LIST, LB_GETCURSEL, 0, 0);
             g_hkCapture = true;
-            HkSetHint(h, L"正在监听… 请按下 组合键 / 鼠标键 / 手柄键");
+            if (g_hkSel >= 0 && g_hkSel < kDpActionCount && wcscmp(kDpActions[g_hkSel].key, L"drag_mod") == 0) {
+                HkSetHint(h, L"正在监听修饰键… 请按住修饰键（如 Ctrl+Alt / Alt+Shift）后点鼠标左键或按回车确认");
+            } else {
+                HkSetHint(h, L"正在监听… 请按下 组合键 / 鼠标键 / 手柄键");
+            }
             SetFocus(h);
             return 0;
         }
@@ -177,6 +181,15 @@ static LRESULT CALLBACK HotkeyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!g_hkCapture) break;
         if (vk == VK_ESCAPE) { g_hkCapture = false; HkSetHint(h, L"已取消"); return 0; }
         if (vk == VK_BACK)   { HkSaveBinding(h, L""); return 0; }
+        bool isDragMod = (g_hkSel >= 0 && g_hkSel < kDpActionCount && wcscmp(kDpActions[g_hkSel].key, L"drag_mod") == 0);
+        if (isDragMod) {
+            if (vk == VK_RETURN) {
+                std::wstring mods = HkModsPrefix();
+                if (!mods.empty() && mods.back() == L'+') mods.pop_back();
+                if (!mods.empty()) HkSaveBinding(h, mods);
+            }
+            return 0;
+        }
         if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN) return 0;
         std::wstring name = HkNameFromVk(vk);
         if (name.empty()) return 0;
@@ -186,7 +199,13 @@ static LRESULT CALLBACK HotkeyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
     case WM_XBUTTONDOWN: {
         if (!g_hkCapture) break;
+        bool isDragMod = (g_hkSel >= 0 && g_hkSel < kDpActionCount && wcscmp(kDpActions[g_hkSel].key, L"drag_mod") == 0);
         std::wstring s = HkModsPrefix();
+        if (isDragMod) {
+            if (!s.empty() && s.back() == L'+') s.pop_back();
+            if (!s.empty()) HkSaveBinding(h, s);
+            return 0;
+        }
         int code = (m == WM_LBUTTONDOWN) ? 1 : (m == WM_RBUTTONDOWN) ? 2 : (m == WM_MBUTTONDOWN) ? 3 : 4;
         wchar_t b[32]; swprintf(b, 32, L"mouse%d", code);
         HkSaveBinding(h, s + b);

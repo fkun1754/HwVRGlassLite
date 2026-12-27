@@ -41,6 +41,7 @@ struct DmCapture {
     std::wstring excludeDevice;
     RECT rect = {0, 0, 0, 0};
     bool started = false;
+    bool needRestart = false;      // DXGI_ERROR_ACCESS_LOST / 分辨率变更时置位，由主循环热重建
     double fps = 0;
     uint64_t frames = 0;
     int lastErr = 0;

@@ -22,11 +22,13 @@ static void HvSwitchLog(const char* fmt, ...) {
     if (!inited) {
         inited = true;
         std::wstring p = ExeDir() + L"\\display_switch.log";
-        f = _wfopen(p.c_str(), L"ab");
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        bool trunc = (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeLow > 65536);
+        f = _wfopen(p.c_str(), trunc ? L"wb" : L"ab");
     }
     if (!f) return;
     SYSTEMTIME st; GetLocalTime(&st);
-    fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    fprintf(f, "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
     va_list ap; va_start(ap, fmt);
     vfprintf(f, fmt, ap);
     va_end(ap);

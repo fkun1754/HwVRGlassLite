@@ -15,8 +15,18 @@ struct DmCamCalib {
     float intr[2][4];
     // FTheta 鱼眼畸变 [2][4]: k0, k1, k3, k4
     float dist[2][4];
-    // 半角立体校正旋转 [2][3]: yaw, pitch, roll（度）
+    // 半角立体校正旋转 [2][3]: yaw, pitch, roll（度，bouguet 关闭时回退用）
     float rectYpr[2][3];
+    // 华为官方 Camera1 相对 Camera0 外参 extrinsicTcm (q=[x,y,z,w], t=[tx,ty,tz])
+    float tcmQ[4];
+    float tcmT[3];
+    // Bouguet stereoRectify 计算的共面校正矩阵 [2][3][3]（rect -> cam，列向量约定）
+    float rectMat[2][3][3];
+    int   useBouguet;     // 1 = 官方 Bouguet 共面立体校正（消掉垂直视差）
+    int   atwOn;
+    float atwCapMs;
+    float atwPredMs;
+    float gamma;
     // 公共视角微调（度）
     float comYpr[3];
     // 眼位重投影参数（mm）
@@ -41,9 +51,10 @@ struct DmCam {
     DmCamCalib calib;
 
     // 运行状态（只读查看）
-    bool     started    = false;
-    bool     ready      = false;     // 已采集到至少 1 帧有效透视帧
-    bool     connected  = false;     // DirectShow 管线正在流式传输
+    bool     started      = false;
+    bool     externalMode = false;   // true = 外部帧注入模式（与 VR6DOF.dll 共存，不独占打开 UVC）
+    bool     ready        = false;   // 已采集到至少 1 帧有效透视帧
+    bool     connected    = false;   // DirectShow 管线或外部帧源正在流式传输
     uint32_t brightFrames = 0;       // 有效透视帧计数
     uint32_t irSkipped    = 0;       // 过滤掉的 IR 暗帧计数
     float    agcGain      = 1.6f;    // 当前平滑 AGC 增益
@@ -60,6 +71,11 @@ struct DmCam {
 
     // 异步启动/停止采集线程（不阻塞渲染循环；关闭时立即释放 UVC 设备不与 VR 模式冲突）
     bool Start();
+    // 外部帧注入模式（6DoF 活跃时由 VR6DOF.dll BufferCB frame-tap 喂帧，零 UVC 冲突）
+    bool StartExternal();
+    void PushExternalFrame(const uint8_t* data, long len);
+    bool IsExternalMode() const { return externalMode; }
+    uint64_t ExternalFrameCount() const { return extFrames_; }
     void Stop();
 
     // 每帧渲染前调用：记录当前头姿（用于 GPU 3DoF ATW 和 AGC 转动冻结）
@@ -70,6 +86,8 @@ struct DmCam {
     void ReleaseGpu();
 
     bool HasFrame() const { return ready && srv != NULL; }
+    // 拷贝最新一帧 1280x480 8bit 灰度双目图（左 0..639 = Cam0，右 640..1279 = Cam1）；若 seq 未变化返回 false
+    bool CopyLatestStereoGray(uint8_t* out1280x480, uint32_t* inOutSeq, uint64_t* outQpc = NULL) const;
 
     // 计算当前帧的 3DoF ATW 旋转矩阵（相机针孔坐标系，列向量约定，直接喂给 PSPass）
     // rotNowEye: 当前渲染眼的朝向矩阵（已含 rollLeft/rollRight）
@@ -79,6 +97,9 @@ struct DmCam {
     // 生成指定相机的立体校正 3x3 矩阵（MakeYPRMat，列向量约定）
     static void MakeYPRMat(float yawDeg, float pitchDeg, float rollDeg, float M[3][3]);
     static void MatMul3(const float A[3][3], const float B[3][3], float O[3][3]);
+    // 官方 GAAVST3::stereoRectify（Bouguet 共面校正）：输入 Tcm (c0->c1)，输出 R0_inv/R1_inv（rect->cam）
+    static void ComputeStereoRectify(const float tcmQ[4], const float tcmT[3],
+                                     float outR0[3][3], float outR1[3][3]);
 
     // 内部回调（供 SampleGrabber 调用）
     void OnRawBuffer(const uint8_t* data, long len);
@@ -117,6 +138,16 @@ private:
     PoseRec          poseRing_[kPoseRingN];
     int              poseHead_  = 0;
     int              poseCount_ = 0;
+
+    // 帧到达节拍拟合（消除 USB/DirectShow 调度抖动）
+    double           rcFitMs_   = 0.0;
+    double           rcLastMs_  = 0.0;
+    double           rcPeriod_  = 66.6667;
+    int              rcSeen_    = 0;
+
+    // 外部帧注入诊断统计
+    volatile uint64_t extFrames_      = 0;
+    bool              extLoggedFirst_ = false;
 
     bool PoseAtQpc(uint64_t targetQpc, Quat* outRot) const;
     static DWORD WINAPI ThreadEntry(LPVOID param);

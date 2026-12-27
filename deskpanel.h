@@ -1,41 +1,80 @@
-// deskpanel.h —— 桌面模式控制面板（HwVRGlassLite 内打开）
-// 改动直接写 desktop-mode\desktop_mode.ini，桌面模式热重载后立即生效。
+// deskpanel.h —— 桌面投屏页面（内嵌于主客户端「桌面投屏」导航页，实时写入 desktop_mode.ini 热重载）
+// 功能分层：
+//   1. 投屏屏幕（直接罗列当前所有可用显示器，勾选即显示，支持最多 4 屏同时弧面投影 + 新建/移除虚拟屏）
+//   2. 画面与空间参数（合理范围：距离 1.2~3.5m / 大小 0.65~1.45× / 曲面 0~100% / 透明度 / 超分 / 锐化；不含俯仰角）
+//   3. 背景、3D 与头部跟随（渐变天空 / 官方全景 / 纯黑 / 双目透视 / 导入图片二级格式菜单 + 跟随/悬停 + 定位重置 + 快捷键）
 #pragma once
 #include <algorithm>
+#include <vector>
+#include <string>
 
-#define IDC_DP_SHOW     1201
-#define IDC_DP_BG       1202
-#define IDC_DP_S3D      1203
-#define IDC_DP_FOLLOW   1204
-#define IDC_DP_HUDPOS   1205
-#define IDC_DP_BGKIND   1206
-#define IDC_DP_BGPICK   1207
+#define IDC_DP_SHOW         1201
+#define IDC_DP_BG           1202
+#define IDC_DP_S3D          1203
+#define IDC_DP_FOLLOW       1204
+#define IDC_DP_DOFMODE      1205
+#define IDC_DP_HANDMODE     1206
+#define IDC_DP_BGPICK       1207
 
-#define IDC_DP_PAN_L    1210
-#define IDC_DP_PAN_R    1211
-#define IDC_DP_PAN_U    1212
-#define IDC_DP_PAN_D    1213
-#define IDC_DP_PAN_C    1214
-#define IDC_DP_FOLLOW_RANGE  1215
-#define IDC_DP_HUD      1216
-#define IDC_DP_AUTOREZERO 1217
-#define IDC_DP_MONITOR  1218
-#define IDC_DP_MONREF   1219
-#define IDC_DP_SLLBL_BASE 1400   // 滑块上方文字标签
+#define IDC_DP_HUD          1216
+#define IDC_DP_AUTOREZERO   1217
+#define IDC_DP_MONREF       1219
+#define IDC_DP_VD_ADD       1220
+#define IDC_DP_VD_DEL       1221
+#define IDC_DP_WIN_DISP     1222
 
-#define IDC_DP_SL_BASE  1300
-#define IDC_DP_VAL_BASE 1340
+#define IDC_DP_HKEDIT       1234
+#define IDC_DP_CTRLBIND     1235
+#define IDC_DP_CF20PAIR     1236
+#define IDC_DP_ZERO         1232
 
-#define IDC_DP_HKEDIT   1234
-#define IDC_DP_ZERO     1232
-#define IDC_DP_CLOSE    1233
+#define IDC_DP_MON_CHK_BASE 1260   // 最多 4 块屏幕的复选框 (1260..1263)
+#define IDC_DP_SL_BASE      1300
+#define IDC_DP_VAL_BASE     1340
+#define IDC_DP_SLLBL_BASE   1400
+#define IDC_DP_STATIC_BASE  1450
 
 static void OpenHotkeyEditor(HWND owner);
+static void DpShowCtrlBindDialog(HWND owner);
+static void DpShowCf20BindDialog(HWND owner);
+static void DpShowCf20PairDialog(HWND owner);
+static void DpPushGlassesToOuterEdge();
+static void DpBeginRestoreVirtualDisplays();
+static void DpShutdownVirtualDisplays();
+static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH);
+static void DpShowRemoveVirtualDialog(HWND owner);
 
-static HWND g_dpWnd = NULL;
+struct DpVirtualDisp {
+    int serial = 0;
+    std::wstring device;
+    int w = 1920, h = 1080;
+    LONG posX = 0, posY = 0;
+    bool hasPos = false;
+    bool checked = true;
+};
+
+static const int kDpMaxMonChecks = 4;
 static std::wstring g_dpIni;
 static bool g_dpLoading = false;
 static bool g_dpPending = false;
+static ULONGLONG g_dpLastWrite = 0;
+static ULONGLONG g_dpVdRefreshAt = 0;
+static int g_dpVdRetriesLeft = 0;
+static std::vector<std::wstring> g_dpVdBeforeDevs;
+static std::vector<DpVirtualDisp> g_dpVirtDisps;
+static DpVirtualDisp g_dpPendingVd;
+static bool g_dpHasPendingVd = false;
+static std::vector<DpVirtualDisp> g_dpRestoreQueue;
+static bool g_dpRestoringVd = false;
+static bool g_dpVdShutdownDone = false;
+static ULONGLONG g_dpLastMemSync = 0;
+static bool g_dpPageVisible = false;
+static bool g_dpRecOn = false;
+static std::wstring g_dpLastCapFile;
+static std::vector<HWND> g_dpCtrls;
+static HWND g_dpBgCombo = NULL;
+static HWND g_dpMonChecks[kDpMaxMonChecks] = {0};
+static HWND g_dpMonEmptyLbl = NULL;
 
 static std::wstring DpIniPath() {
     std::wstring beside = ExeDir() + L"\\desktop-mode\\desktop_mode.ini";
@@ -70,52 +109,47 @@ static void DpSetFloat(const wchar_t* sec, const wchar_t* key, double v) {
     WritePrivateProfileStringW(sec, key, b, g_dpIni.c_str());
 }
 
-// ---------------- 拖条 ----------------
+// ---------------- 滑条定义（规范化合理范围，不含透视俯仰角） ----------------
 struct DpSliderDef {
     const wchar_t* label;
+    const wchar_t* unit;
     const wchar_t* sec;
     const wchar_t* key;
     double lo, hi;
     double def;
-    int    div;
-    int    x, y;
+    double iniMul;   // 显示值 * iniMul = 写入 ini 的值
+    int    div;      // 滑条刻度精度（每 1.0 对应的步数）
+    int    decimals; // 文本显示小数位
 };
+
+// 索引 0..5 在「画面与空间参数」卡片；索引 6..7 在「环境与交互」跟随区
 static const DpSliderDef kDpSliders[] = {
-    { L"距离(米)",        L"display", L"distance",      0.5,  10.0,   2.00, 100,  26, 262 },
-    { L"大小",            L"display", L"scale",         1.0,  10.0,   2.00, 100, 330, 262 },
-    { L"不透明度",        L"display", L"opacity",       0.0,   1.0,   1.00, 100,  26, 312 },
-    { L"曲面(0-5)",       L"display", L"curvature",     0.0,   5.0,   0.00, 100, 330, 312 },   // 刻度 5 = 曲面值 50
-    { L"画面超分(倍)",    L"display", L"superres",      1.0,   2.0,   1.00, 100,  26, 362 },
-    { L"跟随触发范围(°)", L"mode",    L"follow_range",  5.0,  60.0,  20.00, 100,  26, 486 },
-    { L"跟随延迟(秒)",    L"mode",    L"settle",        0.0,   5.0,   1.00, 100, 330, 486 },
+    { L"距离",         L"m",  L"display", L"distance",     1.2,   3.5,   2.0,   1.0,  20, 1 },
+    { L"大小",         L"×",  L"display", L"scale",        0.65,  1.45,  1.0,   1.0, 100, 2 },
+    { L"曲面",         L"%",  L"display", L"curvature",    0.0, 100.0,  35.0,   1.0,   1, 0 },
+    { L"不透明度",     L"%",  L"display", L"opacity",     10.0, 100.0, 100.0,  0.01,   1, 0 },
+    { L"画面超分",     L"×",  L"display", L"superres",     1.0,   2.0,   1.5,   1.0,  10, 1 },
+    { L"画面锐化",     L"%",  L"display", L"sharpness",    0.0, 100.0,  35.0,  0.01,   1, 0 },
+    { L"跟随范围",     L"°",  L"mode",    L"follow_range", 8.0,  45.0,  20.0,   1.0,   1, 0 },
+    { L"跟随延迟",     L"s",  L"mode",    L"settle",       0.0,   3.0,   1.0,   1.0,  10, 1 },
 };
 static const int kDpSliderCount = (int)(sizeof(kDpSliders) / sizeof(kDpSliders[0]));
 
-// ---------------- 快捷键动作 ----------------
+// ---------------- 精简后的常用快捷键动作表（供 hotkeyedit.h 复用） ----------------
 struct DpAction { const wchar_t* key; const wchar_t* cn; const wchar_t* def; };
 static const DpAction kDpActions[] = {
-    { L"recenter",     L"桌面回中",        L"ctrl+alt+home" },
-    { L"pan_up",       L"桌面上移",        L"ctrl+alt+up" },
-    { L"pan_down",     L"桌面下移",        L"ctrl+alt+down" },
-    { L"pan_left",     L"桌面左移",        L"ctrl+alt+left" },
-    { L"pan_right",    L"桌面右移",        L"ctrl+alt+right" },
-    { L"zoom_in",      L"桌面放大",        L"ctrl+alt+=" },
-    { L"zoom_out",     L"桌面缩小",        L"ctrl+alt+-" },
-    { L"curv_up",      L"曲面增强",        L"ctrl+alt+pageup" },
-    { L"curv_down",    L"曲面减弱",        L"ctrl+alt+pagedown" },
-    { L"dist_far",     L"桌面变远",        L"ctrl+alt+]" },
-    { L"dist_near",    L"桌面变近",        L"ctrl+alt+[" },
-    { L"s3d_cycle",    L"3D 模式循环切换", L"ctrl+alt+3" },
-    { L"toggle_hover", L"跟随/悬停切换",   L"ctrl+alt+f" },
-    { L"toggle_hud",   L"监控面板开关",    L"ctrl+alt+h" },
-    { L"opacity_up",   L"不透明度增加",    L"ctrl+alt+o" },
-    { L"opacity_down", L"不透明度减少",    L"ctrl+alt+shift+o" },
-    { L"toggle_screen",L"显示/隐藏桌面",   L"ctrl+alt+d" },
-    { L"bg_cycle",     L"背景切换",        L"" },
-    { L"monitor_cycle",      L"切换投影屏幕",    L"ctrl+alt+n" },
-    { L"toggle_passthrough", L"透视模式开关",    L"ctrl+alt+p" },
-    { L"rezero",             L"定位重置",        L"ctrl+alt+z" },
-    { L"exit",         L"退出程序",        L"ctrl+alt+q" },
+    { L"recenter",           L"桌面回中",          L"ctrl+alt+home" },
+    { L"drag_mod",           L"任意位置拖动窗口键", L"ctrl+alt" },
+    { L"rezero",             L"定位重置",          L"ctrl+alt+z" },
+    { L"toggle_hover",       L"跟随/悬停切换",     L"ctrl+alt+f" },
+    { L"toggle_passthrough", L"双目透视开关",      L"ctrl+alt+p" },
+    { L"toggle_screen",      L"显示/隐藏桌面",     L"ctrl+alt+d" },
+    { L"zoom_in",            L"桌面放大",          L"ctrl+alt+=" },
+    { L"zoom_out",           L"桌面缩小",          L"ctrl+alt+-" },
+    { L"dist_far",           L"桌面变远",          L"ctrl+alt+]" },
+    { L"dist_near",          L"桌面变近",          L"ctrl+alt+[" },
+    { L"s3d_cycle",          L"3D 模式切换",       L"ctrl+alt+3" },
+    { L"exit",               L"退出桌面模式",      L"ctrl+alt+q" },
 };
 static const int kDpActionCount = (int)(sizeof(kDpActions) / sizeof(kDpActions[0]));
 
@@ -128,25 +162,51 @@ static void DpEffectiveHotkey(int i, wchar_t* out, int n, bool* isCustom) {
 
 static void DpHotkeySummary(std::wstring* out) {
     int custom = 0;
-    std::wstring first;
     for (int i = 0; i < kDpActionCount; i++) {
         bool isCustom = false;
         wchar_t b[128];
         DpEffectiveHotkey(i, b, 128, &isCustom);
         if (isCustom) custom++;
-        if (first.empty() && b[0]) { first = kDpActions[i].cn; first += L" = "; first += b; }
     }
-    wchar_t n[192];
-    if (custom == 0) swprintf(n, 192, L"全部 %d 项为内置默认热键   例：%ls", kDpActionCount, first.c_str());
-    else             swprintf(n, 192, L"已自定义 %d / %d 项（其余为默认）", custom, kDpActionCount);
+    wchar_t n[128];
+    if (custom == 0) swprintf(n, 128, L"已启用 %d 项默认快捷键", kDpActionCount);
+    else             swprintf(n, 128, L"已自定义 %d / %d 项快捷键", custom, kDpActionCount);
     *out = n;
 }
 
-// 「跟随头部」才显示"跟随触发范围/跟随延迟"两个滑条（kDpSliders 索引 5、6）
+static double DpSliderValue(HWND h, int i) {
+    int pos = (int)SendDlgItemMessageW(h, IDC_DP_SL_BASE + i, TBM_GETPOS, 0, 0);
+    const DpSliderDef& d = kDpSliders[i];
+    return d.lo + (double)pos / (double)d.div;
+}
+
+static void DpRefreshValueLabels(HWND h) {
+    wchar_t b[48];
+    for (int i = 0; i < kDpSliderCount; i++) {
+        const DpSliderDef& d = kDpSliders[i];
+        double v = DpSliderValue(h, i);
+        if (d.decimals == 0)      swprintf(b, 48, L"%.0f%ls", v, d.unit);
+        else if (d.decimals == 1) swprintf(b, 48, L"%.1f%ls", v, d.unit);
+        else                      swprintf(b, 48, L"%.2f%ls", v, d.unit);
+        SetDlgItemTextW(h, IDC_DP_VAL_BASE + i, b);
+    }
+}
+
+static void DpWriteAllSliders(HWND h) {
+    for (int i = 0; i < kDpSliderCount; i++) {
+        const DpSliderDef& d = kDpSliders[i];
+        double v = DpSliderValue(h, i);
+        if (v < d.lo) v = d.lo;
+        if (v > d.hi) v = d.hi;
+        DpSetFloat(d.sec, d.key, v * d.iniMul);
+    }
+}
+
 static void DpRefreshFollowSliders(HWND h) {
+    if (!g_dpPageVisible) return;
     int follow = (int)SendDlgItemMessageW(h, IDC_DP_FOLLOW, CB_GETCURSEL, 0, 0);
     int cmd = (follow == 0) ? SW_SHOW : SW_HIDE;
-    for (int i = 5; i <= 6 && i < kDpSliderCount; i++) {
+    for (int i = 6; i <= 7 && i < kDpSliderCount; i++) {
         HWND a = GetDlgItem(h, IDC_DP_SL_BASE + i);
         HWND b = GetDlgItem(h, IDC_DP_VAL_BASE + i);
         HWND c = GetDlgItem(h, IDC_DP_SLLBL_BASE + i);
@@ -156,37 +216,7 @@ static void DpRefreshFollowSliders(HWND h) {
     }
 }
 
-// 显示刻度 → ini 实际值的倍数（曲面显示 0-5，存 0-50）
-static double DpSliderMul(int i) {
-    return !_wcsicmp(kDpSliders[i].key, L"curvature") ? 10.0 : 1.0;
-}
-static double DpSliderValue(HWND h, int i) {
-    int pos = (int)SendDlgItemMessageW(h, IDC_DP_SL_BASE + i, TBM_GETPOS, 0, 0);
-    const DpSliderDef& d = kDpSliders[i];
-    return d.lo + (double)pos / d.div;
-}
-static void DpSliderText(int i, double v, wchar_t* out, int n) {
-    (void)i;
-    swprintf(out, n, L"%.1f", v);      // 所有参数统一一位小数
-}
-static void DpRefreshValueLabels(HWND h) {
-    wchar_t b[32];
-    for (int i = 0; i < kDpSliderCount; i++) {
-        DpSliderText(i, DpSliderValue(h, i), b, 32);
-        SetDlgItemTextW(h, IDC_DP_VAL_BASE + i, b);
-    }
-}
-static void DpWriteAllSliders(HWND h) {
-    for (int i = 0; i < kDpSliderCount; i++) {
-        double v = DpSliderValue(h, i);
-        const DpSliderDef& d = kDpSliders[i];
-        if (v < d.lo) v = d.lo;
-        if (v > d.hi) v = d.hi;
-        DpSetFloat(d.sec, d.key, v * DpSliderMul(i));
-    }
-}
-
-// ---------------- 背景图片列表（按文件名显示，可多张） ----------------
+// ---------------- 背景图片列表 ----------------
 static std::vector<std::wstring> DpPanoList() {
     wchar_t buf[8192] = {0};
     GetPrivateProfileStringW(L"background", L"pano_list", L"", buf, 8192, g_dpIni.c_str());
@@ -209,10 +239,7 @@ static std::wstring DpBaseName(const std::wstring& path) {
     return (p == std::wstring::npos) ? path : path.substr(p + 1);
 }
 
-static HWND g_dpBgCombo = NULL;
-static HWND g_dpMonCombo = NULL;
-
-// ---------------- 多屏枚举（忽略 VR 眼镜自己的屏幕，顺序与渲染端完全一致） ----------------
+// ---------------- 多屏枚举（过滤眼镜屏，按主屏优先+物理位置排序） ----------------
 struct DpMonitorInfo {
     std::wstring device;
     std::wstring name;
@@ -272,7 +299,6 @@ static BOOL CALLBACK DpMonEnumProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
         physW = (int)dm.dmPelsWidth;
         physH = (int)dm.dmPelsHeight;
     }
-    // 忽略眼镜自己的 3200x1600 屏幕
     if ((physW == 3200 && physH == 1600) || (physW == 1600 && physH == 3200))
         return TRUE;
 
@@ -299,8 +325,58 @@ static BOOL CALLBACK DpMonEnumProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
     return TRUE;
 }
 
-static void DpFillMonitorCombo(HWND h) {
-    if (!g_dpMonCombo) return;
+static std::vector<std::wstring> DpReadSelectedMonitors() {
+    wchar_t buf[512] = {0};
+    GetPrivateProfileStringW(L"display", L"monitors", L"", buf, 512, g_dpIni.c_str());
+    std::vector<std::wstring> out;
+    std::wstring cur;
+    for (const wchar_t* p = buf; *p; p++) {
+        if (*p == L'|' || *p == L',' || *p == L';') {
+            if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+        } else cur += *p;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    if (out.empty()) {
+        wchar_t single[64] = {0};
+        GetPrivateProfileStringW(L"display", L"monitor_device", L"", single, 64, g_dpIni.c_str());
+        if (single[0]) out.push_back(single);
+    }
+    return out;
+}
+
+static void DpSaveSelectedMonitors(HWND h, int toggledId) {
+    std::wstring joined;
+    int firstIdx = -1;
+    std::wstring firstDev;
+    int checkedCount = 0;
+    for (size_t i = 0; i < g_dpMonitors.size() && i < (size_t)kDpMaxMonChecks; i++) {
+        if (!g_dpMonChecks[i]) continue;
+        if (SendMessageW(g_dpMonChecks[i], BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            if (!joined.empty()) joined += L"|";
+            joined += g_dpMonitors[i].device;
+            if (firstIdx < 0) { firstIdx = (int)i; firstDev = g_dpMonitors[i].device; }
+            checkedCount++;
+        }
+    }
+    // 至少保留一块屏幕被勾选
+    if (checkedCount == 0 && toggledId >= IDC_DP_MON_CHK_BASE && toggledId < IDC_DP_MON_CHK_BASE + kDpMaxMonChecks) {
+        int idx = toggledId - IDC_DP_MON_CHK_BASE;
+        if (idx >= 0 && idx < (int)g_dpMonitors.size() && g_dpMonChecks[idx]) {
+            SendMessageW(g_dpMonChecks[idx], BM_SETCHECK, BST_CHECKED, 0);
+            joined = g_dpMonitors[idx].device;
+            firstIdx = idx;
+            firstDev = g_dpMonitors[idx].device;
+        }
+    }
+    if (firstIdx >= 0) {
+        DpSetInt(L"display", L"monitor", firstIdx);
+        WritePrivateProfileStringW(L"display", L"monitor_device", firstDev.c_str(), g_dpIni.c_str());
+    }
+    WritePrivateProfileStringW(L"display", L"monitors", joined.c_str(), g_dpIni.c_str());
+    (void)h;
+}
+
+static void DpRefreshMonitorChecks(HWND h) {
     g_dpMonitors.clear();
     EnumDisplayMonitors(NULL, NULL, DpMonEnumProc, (LPARAM)&g_dpMonitors);
     std::sort(g_dpMonitors.begin(), g_dpMonitors.end(), [](const DpMonitorInfo& a, const DpMonitorInfo& b) {
@@ -310,54 +386,40 @@ static void DpFillMonitorCombo(HWND h) {
         return a.device < b.device;
     });
 
-    SendMessageW(g_dpMonCombo, CB_RESETCONTENT, 0, 0);
-    if (g_dpMonitors.empty()) {
-        SendMessageW(g_dpMonCombo, CB_ADDSTRING, 0, (LPARAM)L"未检测到可用显示器");
-        SendMessageW(g_dpMonCombo, CB_SETCURSEL, 0, 0);
-        return;
-    }
-    for (size_t i = 0; i < g_dpMonitors.size(); i++) {
-        const DpMonitorInfo& m = g_dpMonitors[i];
-        wchar_t label[256];
-        const wchar_t* tag = m.primary ? L"（主屏）" : (m.h > m.w ? L"（竖屏）" : L"");
-        if (!m.name.empty() && _wcsicmp(m.name.c_str(), L"Generic PnP Monitor") != 0 &&
-            wcscmp(m.name.c_str(), L"通用即插即用监视器") != 0) {
-            swprintf(label, 256, L"屏幕 %d%ls  %dx%d  %ls", (int)i + 1, tag, m.w, m.h, m.name.c_str());
+    std::vector<std::wstring> sel = DpReadSelectedMonitors();
+    int anyChecked = 0;
+    for (int i = 0; i < kDpMaxMonChecks; i++) {
+        if (!g_dpMonChecks[i]) continue;
+        if (i < (int)g_dpMonitors.size()) {
+            const DpMonitorInfo& m = g_dpMonitors[i];
+            wchar_t label[256];
+            const wchar_t* tag = m.primary ? L"主屏" : (m.h > m.w ? L"竖屏" : L"副屏");
+            if (!m.name.empty() && _wcsicmp(m.name.c_str(), L"Generic PnP Monitor") != 0 &&
+                wcscmp(m.name.c_str(), L"通用即插即用监视器") != 0) {
+                swprintf(label, 256, L"屏幕%d (%ls) %dx%d · %ls", i + 1, tag, m.w, m.h, m.name.c_str());
+            } else {
+                swprintf(label, 256, L"屏幕%d (%ls) %dx%d", i + 1, tag, m.w, m.h);
+            }
+            SetWindowTextW(g_dpMonChecks[i], label);
+            bool chk = false;
+            for (size_t j = 0; j < sel.size(); j++) {
+                if (_wcsicmp(sel[j].c_str(), m.device.c_str()) == 0) { chk = true; break; }
+            }
+            if (chk) anyChecked++;
+            SendMessageW(g_dpMonChecks[i], BM_SETCHECK, chk ? BST_CHECKED : BST_UNCHECKED, 0);
+            ShowWindow(g_dpMonChecks[i], g_dpPageVisible ? SW_SHOW : SW_HIDE);
         } else {
-            swprintf(label, 256, L"屏幕 %d%ls  %dx%d", (int)i + 1, tag, m.w, m.h);
-        }
-        SendMessageW(g_dpMonCombo, CB_ADDSTRING, 0, (LPARAM)label);
-    }
-
-    wchar_t curDev[64] = {0};
-    GetPrivateProfileStringW(L"display", L"monitor_device", L"", curDev, 64, g_dpIni.c_str());
-    int curIdx = DpInt(L"display", L"monitor", 0);
-    int sel = -1;
-    if (curDev[0]) {
-        for (size_t i = 0; i < g_dpMonitors.size(); i++) {
-            if (_wcsicmp(g_dpMonitors[i].device.c_str(), curDev) == 0) { sel = (int)i; break; }
+            ShowWindow(g_dpMonChecks[i], SW_HIDE);
         }
     }
-    if (sel < 0) sel = (curIdx >= 0 && curIdx < (int)g_dpMonitors.size()) ? curIdx : 0;
-    SendMessageW(g_dpMonCombo, CB_SETCURSEL, sel, 0);
+    // 如果之前保存的屏幕都不在线了，默认勾选第 1 块可用屏
+    if (anyChecked == 0 && !g_dpMonitors.empty() && g_dpMonChecks[0]) {
+        SendMessageW(g_dpMonChecks[0], BM_SETCHECK, BST_CHECKED, 0);
+    }
+    if (g_dpMonEmptyLbl) {
+        ShowWindow(g_dpMonEmptyLbl, (g_dpPageVisible && g_dpMonitors.empty()) ? SW_SHOW : SW_HIDE);
+    }
     (void)h;
-}
-
-static void DpSyncMonitorSelection() {
-    if (!g_dpMonCombo || g_dpMonitors.empty()) return;
-    if (SendMessageW(g_dpMonCombo, CB_GETDROPPEDSTATE, 0, 0)) return;
-    wchar_t curDev[64] = {0};
-    GetPrivateProfileStringW(L"display", L"monitor_device", L"", curDev, 64, g_dpIni.c_str());
-    int curIdx = DpInt(L"display", L"monitor", 0);
-    int want = -1;
-    if (curDev[0]) {
-        for (size_t i = 0; i < g_dpMonitors.size(); i++) {
-            if (_wcsicmp(g_dpMonitors[i].device.c_str(), curDev) == 0) { want = (int)i; break; }
-        }
-    }
-    if (want < 0) want = (curIdx >= 0 && curIdx < (int)g_dpMonitors.size()) ? curIdx : 0;
-    int curSel = (int)SendMessageW(g_dpMonCombo, CB_GETCURSEL, 0, 0);
-    if (want != curSel) SendMessageW(g_dpMonCombo, CB_SETCURSEL, want, 0);
 }
 
 static void DpFillBgCombo(HWND h) {
@@ -410,7 +472,7 @@ static void DpSyncBgSelection() {
     if (want != curSel) SendMessageW(g_dpBgCombo, CB_SETCURSEL, want, 0);
 }
 
-static void DpPickBackground(HWND owner) {
+static void DpPickBackground(HWND owner, int panoKind) {
     wchar_t file[MAX_PATH] = {0};
     OPENFILENAMEW ofn; ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
@@ -426,298 +488,1511 @@ static void DpPickBackground(HWND owner) {
     for (size_t i = 0; i < list.size(); i++) if (list[i] == file) exists = true;
     if (!exists) list.push_back(file);
     DpSetPanoList(list);
+    DpSetInt(L"background", L"pano_kind", panoKind);
     DpSetInt(L"background", L"mode", 0);
     DpSetInt(L"background", L"venv", 2);
     WritePrivateProfileStringW(L"background", L"panorama", file, g_dpIni.c_str());
     DpFillBgCombo(owner);
 }
 
-
-// ---------------- 桌面平移（面板按钮 / 按住重复） ----------------
-static void DpPanStep(int id) {
-    double step = 0.05;   // 距离固定 2 米，平移步长固定
-    double px = DpFloat(L"display", L"pan_x", 0.0), py = DpFloat(L"display", L"pan_y", 0.0);
-    if (id == IDC_DP_PAN_L) px -= step;
-    else if (id == IDC_DP_PAN_R) px += step;
-    else if (id == IDC_DP_PAN_U) py += step;
-    else if (id == IDC_DP_PAN_D) py -= step;
-    else { px = 0.0; py = 0.0; }
-    if (px < -3.0) px = -3.0; if (px > 3.0) px = 3.0;
-    if (py < -3.0) py = -3.0; if (py > 3.0) py = 3.0;
-    DpSetFloat(L"display", L"pan_x", px);
-    DpSetFloat(L"display", L"pan_y", py);
-}
-
-// 鼠标按住平移按钮时命中哪个按钮（-1 = 没有）
-static int DpHitPanButton(HWND h) {
-    static const int ids[5] = { IDC_DP_PAN_L, IDC_DP_PAN_R, IDC_DP_PAN_U, IDC_DP_PAN_D, IDC_DP_PAN_C };
-    POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
-    for (int i = 0; i < 5; i++) {
-        HWND b = GetDlgItem(h, ids[i]);
-        if (!b) continue;
-        RECT r; GetWindowRect(b, &r); MapWindowPoints(NULL, h, (POINT*)&r, 2);
-        if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) return ids[i];
+static void DpShowBgImportMenu(HWND h) {
+    HMENU pm = CreatePopupMenu();
+    int curKind = DpInt(L"background", L"pano_kind", 0);
+    const wchar_t* labels[4] = {
+        L"导入 360° 2D 全景图…",
+        L"导入 180° 2D 全景图…",
+        L"导入 360° 立体(左右) 全景图…",
+        L"导入 180° 立体(左右) 全景图…"
+    };
+    for (int i = 0; i < 4; i++) {
+        UINT fl = MF_STRING | (curKind == i ? MF_CHECKED : 0);
+        AppendMenuW(pm, fl, 100 + i, labels[i]);
     }
-    return -1;
+    RECT br = {0};
+    HWND btn = GetDlgItem(h, IDC_DP_BGPICK);
+    if (btn) GetWindowRect(btn, &br);
+    int x = btn ? br.left : 0, y = btn ? br.bottom : 0;
+    if (!btn) { POINT pt; GetCursorPos(&pt); x = pt.x; y = pt.y; }
+    int cmd = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, h, NULL);
+    DestroyMenu(pm);
+    if (cmd >= 100 && cmd <= 103) {
+        DpPickBackground(h, cmd - 100);
+    }
 }
 
-// ---------------- 窗口过程 ----------------
-static LRESULT CALLBACK DeskPanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    switch (m) {
-    case WM_CREATE: {
-        HFONT f  = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        HFONT fb = CreateFontW(-14, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-        g_dpIni = DpIniPath();
+// 移除旧方向微调按钮：改为在桌面模式中按住自定义修饰键（默认 Ctrl+Alt）拖动任务栏直接移动窗口
+static HWND g_dpDragHint = NULL;
+
+// ---------------- 卡片几何计算（随主窗口大小自适应） ----------------
+struct DpLayout {
+    RECT monCard;
+    RECT paramCard;
+    RECT envCard;
+};
+
+static DpLayout CalcDpLayout(int contentX, int contentW, int H) {
+    DpLayout l;
+    const int topY = 70, gap = 10;
+    int monH = 104;
+    int paramH = 182;
+    int envY = topY + monH + gap + paramH + gap;
+    int envH = H - envY - 42;
+    if (envH < 212) envH = 212;
+    l.monCard   = { contentX, topY, contentX + contentW, topY + monH };
+    l.paramCard = { contentX, topY + monH + gap, contentX + contentW, topY + monH + gap + paramH };
+    l.envCard   = { contentX, envY, contentX + contentW, envY + envH };
+    return l;
+}
+
+static HWND DpAddCtrl(HWND parent, const wchar_t* cls, const wchar_t* txt, DWORD st, int id, HFONT font) {
+    HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | st, 0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, NULL, NULL);
+    if (c) {
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+        g_dpCtrls.push_back(c);
+    }
+    return c;
+}
+
+static void DpCreatePage(HWND parent) {
+    EnsureFonts();
+    g_dpIni = DpIniPath();
+    g_dpLoading = true;
+    g_dpCtrls.clear();
+
+    // 1) 投屏屏幕多选卡（支持勾选多屏 + 新建/移除虚拟屏）
+    for (int i = 0; i < kDpMaxMonChecks; i++) {
+        g_dpMonChecks[i] = DpAddCtrl(parent, L"BUTTON", L"", BS_AUTOCHECKBOX, IDC_DP_MON_CHK_BASE + i, g_fontUi);
+    }
+    g_dpMonEmptyLbl = DpAddCtrl(parent, L"STATIC", L"未检测到可投影的显示器（已自动过滤头显屏）", SS_LEFT, IDC_DP_STATIC_BASE + 0, g_fontSub);
+    DpAddCtrl(parent, L"BUTTON", L"显示设置",     BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_WIN_DISP, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"+ 新建虚拟屏", BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_VD_ADD, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"移除虚拟屏",   BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_VD_DEL, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"刷新",         BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_MONREF, g_fontUi);
+
+    // 2) 画面与空间参数 + 跟随滑条 (0..7)
+    for (int i = 0; i < kDpSliderCount; i++) {
+        const DpSliderDef& d = kDpSliders[i];
+        DpAddCtrl(parent, L"STATIC", d.label, SS_LEFT, IDC_DP_SLLBL_BASE + i, g_fontUi);
+        HWND tb = DpAddCtrl(parent, L"msctls_trackbar32", L"", TBS_HORZ | TBS_NOTICKS, IDC_DP_SL_BASE + i, g_fontUi);
+        SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, (int)((d.hi - d.lo) * d.div + 0.5)));
+        SendMessageW(tb, TBM_SETPAGESIZE, 0, (d.div >= 10) ? (d.div / 5) : 5);
+        SendMessageW(tb, TBM_SETLINESIZE, 0, (d.div >= 20) ? (d.div / 20) : 1);
+        double v = DpFloat(d.sec, d.key, d.def * d.iniMul) / d.iniMul;
+        if (v < d.lo) v = d.lo;
+        if (v > d.hi) v = d.hi;
+        SendMessageW(tb, TBM_SETPOS, TRUE, (int)((v - d.lo) * d.div + 0.5));
+        DpAddCtrl(parent, L"STATIC", L"", SS_RIGHT, IDC_DP_VAL_BASE + i, g_fontSub);
+    }
+
+    // 3) 环境、3D 与交互（背景格式收进「导入图片 ▾」二级菜单）
+    DpAddCtrl(parent, L"STATIC", L"背景", SS_LEFT, IDC_DP_STATIC_BASE + 1, g_fontUi);
+    g_dpBgCombo = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_BG, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"导入图片 ▾", BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_BGPICK, g_fontUi);
+
+    DpAddCtrl(parent, L"STATIC", L"3D", SS_LEFT, IDC_DP_STATIC_BASE + 2, g_fontUi);
+    HWND cbS3d = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_S3D, g_fontUi);
+    SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"2D（两眼同画面）");
+    SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"左右并排（半宽）");
+    SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"左右并排（全宽）");
+    SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"上下并排");
+
+    DpAddCtrl(parent, L"STATIC", L"跟随", SS_LEFT, IDC_DP_STATIC_BASE + 3, g_fontUi);
+    HWND cbFollow = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_FOLLOW, g_fontUi);
+    SendMessageW(cbFollow, CB_ADDSTRING, 0, (LPARAM)L"跟随头部");
+    SendMessageW(cbFollow, CB_ADDSTRING, 0, (LPARAM)L"悬停（固定空间）");
+
+    DpAddCtrl(parent, L"STATIC", L"交互", SS_LEFT, IDC_DP_STATIC_BASE + 5, g_fontUi);
+    HWND cbHand = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_HANDMODE, g_fontUi);
+    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"关闭");
+    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"6DoF 手柄");
+    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"3DoF 手柄 (CF20)");
+    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"头手交互 (头瞄+手势)");
+    DpAddCtrl(parent, L"BUTTON", L"手柄按键…",      BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_CTRLBIND, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"3DoF 手柄配对…", BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_CF20PAIR, g_fontUi);
+
+    HWND chkShow = DpAddCtrl(parent, L"BUTTON", L"显示桌面", BS_AUTOCHECKBOX, IDC_DP_SHOW, g_fontUi);
+    HWND chkHud  = DpAddCtrl(parent, L"BUTTON", L"监控面板", BS_AUTOCHECKBOX, IDC_DP_HUD, g_fontUi);
+    HWND chkNod  = DpAddCtrl(parent, L"BUTTON", L"快速点头重置定位", BS_AUTOCHECKBOX, IDC_DP_AUTOREZERO, g_fontUi);
+
+    DpAddCtrl(parent, L"BUTTON", L"定位重置",       BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_ZERO,   g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"自定义快捷键…",  BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_HKEDIT, g_fontUi);
+    g_dpDragHint = DpAddCtrl(parent, L"STATIC", L"按住 Ctrl+Alt 或手柄握持键：移动单屏；摇杆推拉调距、左右缩放",
+                             SS_LEFT | SS_ENDELLIPSIS, IDC_DP_STATIC_BASE + 9, g_fontSub);
+
+    // 初值加载
+    SendMessageW(chkShow, BM_SETCHECK, DpFloat(L"display", L"opacity", 1.0) > 0.01 ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(chkHud,  BM_SETCHECK, DpInt(L"hud", L"panel", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(chkNod,  BM_SETCHECK, DpInt(L"imu", L"auto_rezero", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    DpFillBgCombo(parent);
+    DpPushGlassesToOuterEdge();
+    DpRefreshMonitorChecks(parent);
+    SendMessageW(cbS3d,    CB_SETCURSEL, DpInt(L"s3d", L"mode", 0), 0);
+    SendMessageW(cbFollow, CB_SETCURSEL, DpInt(L"mode", L"follow", 1) ? 0 : 1, 0);
+    {
+        int hm = DpInt(L"mode", L"hand_mode", 0);
+        int sel = 0;
+        if (hm == 1) sel = 1;       // 6DoF 手柄
+        else if (hm == 3) sel = 2;  // 3DoF 手柄 (CF20)
+        else if (hm == 2) sel = 3;  // 头手交互
+        SendMessageW(cbHand, CB_SETCURSEL, sel, 0);
+    }
+    DpRefreshValueLabels(parent);
+    g_dpLoading = false;
+    DpBeginRestoreVirtualDisplays();
+}
+
+static void DpLayoutPage(HWND h, int contentX, int contentW, int H) {
+    DpLayout l = CalcDpLayout(contentX, contentW, H);
+    const int inP = 16;
+
+    // 1) 投屏屏幕多选卡（2x2 网格 + 右上角：显示设置 / + 新建虚拟屏 / 移除虚拟屏 / 刷新）
+    int refW = 52, delW = 82, addW = 94, winW = 72, btnGap = 6;
+    int rxBtn = l.monCard.right - inP - refW;
+    SetWindowPos(GetDlgItem(h, IDC_DP_MONREF), NULL, rxBtn, l.monCard.top + 6, refW, 26, SWP_NOZORDER);
+    rxBtn -= (delW + btnGap);
+    SetWindowPos(GetDlgItem(h, IDC_DP_VD_DEL), NULL, rxBtn, l.monCard.top + 6, delW, 26, SWP_NOZORDER);
+    rxBtn -= (addW + btnGap);
+    SetWindowPos(GetDlgItem(h, IDC_DP_VD_ADD), NULL, rxBtn, l.monCard.top + 6, addW, 26, SWP_NOZORDER);
+    rxBtn -= (winW + btnGap);
+    SetWindowPos(GetDlgItem(h, IDC_DP_WIN_DISP), NULL, rxBtn, l.monCard.top + 6, winW, 26, SWP_NOZORDER);
+
+    int monColW = (contentW - inP * 2 - 12) / 2;
+    for (int i = 0; i < kDpMaxMonChecks; i++) {
+        if (!g_dpMonChecks[i]) continue;
+        int rx = l.monCard.left + inP + (i % 2) * (monColW + 12);
+        int ry = l.monCard.top + 42 + (i / 2) * 26;
+        SetWindowPos(g_dpMonChecks[i], NULL, rx, ry, monColW, 24, SWP_NOZORDER);
+    }
+    if (g_dpMonEmptyLbl) {
+        SetWindowPos(g_dpMonEmptyLbl, NULL, l.monCard.left + inP, l.monCard.top + 48, contentW - inP * 2, 22, SWP_NOZORDER);
+    }
+
+    // 2) 画面与空间参数（2列 x 3行滑条）
+    int colW = (contentW - inP * 2 - 24) / 2;
+    for (int i = 0; i < 6; i++) {
+        int col = i % 2, row = i / 2;
+        int sx = l.paramCard.left + inP + col * (colW + 24);
+        int sy = l.paramCard.top + 42 + row * 44;
+        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, sy, colW - 60, 18, SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - 60, sy, 60, 18, SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, sy + 18, colW, 24, SWP_NOZORDER);
+    }
+
+    // 3) 环境、3D 与交互
+    int ex = l.envCard.left + inP;
+    int ey = l.envCard.top + 42;
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 1), NULL, ex, ey + 4, 38, 20, SWP_NOZORDER);
+    SetWindowPos(g_dpBgCombo,                           NULL, ex + 42, ey, 196, 260, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_BGPICK),          NULL, ex + 246, ey - 1, 108, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_SHOW),            NULL, ex + 372, ey + 2, 92, 22, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HUD),             NULL, ex + 472, ey + 2, 92, 22, SWP_NOZORDER);
+
+    int r2y = ey + 30;
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 2), NULL, ex, r2y + 4, 38, 20, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_S3D),             NULL, ex + 42, r2y, 196, 200, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 3), NULL, ex + 250, r2y + 4, 38, 20, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_FOLLOW),          NULL, ex + 292, r2y, 168, 200, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_AUTOREZERO),      NULL, ex + 472, r2y + 2, 130, 22, SWP_NOZORDER);
+
+    int r2by = r2y + 30;
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 5), NULL, ex, r2by + 4, 38, 20, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HANDMODE),        NULL, ex + 42, r2by, 196, 200, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_CTRLBIND),        NULL, ex + 246, r2by - 1, 96, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_CF20PAIR),        NULL, ex + 350, r2by - 1, 118, 26, SWP_NOZORDER);
+
+    int r3y = r2by + 30;
+    for (int i = 6; i <= 7; i++) {
+        int col = i - 6;
+        int sx = ex + col * (colW + 24);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, r3y, colW - 56, 18, SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - 56, r3y, 56, 18, SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, r3y + 16, colW, 22, SWP_NOZORDER);
+    }
+
+    int r4y = l.envCard.bottom - 36;
+    SetWindowPos(GetDlgItem(h, IDC_DP_ZERO),   NULL, ex,       r4y, 92, 30, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HKEDIT), NULL, ex + 102, r4y, 126, 30, SWP_NOZORDER);
+    if (g_dpDragHint) {
+        SetWindowPos(g_dpDragHint, NULL, ex + 240, r4y + 6, contentW - inP * 2 - 240, 20, SWP_NOZORDER);
+    }
+}
+
+static void DpSyncHandModeButtons(HWND h) {
+    if (!g_dpPageVisible) return;
+    int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
+    HWND hBind = GetDlgItem(h, IDC_DP_CTRLBIND);
+    HWND hPair = GetDlgItem(h, IDC_DP_CF20PAIR);
+    if (hBind) ShowWindow(hBind, (sel == 1 || sel == 2) ? SW_SHOW : SW_HIDE);
+    if (hPair) ShowWindow(hPair, (sel == 2) ? SW_SHOW : SW_HIDE);
+}
+
+static void DpSyncHandModeSelection(HWND h) {
+    HWND cb = GetDlgItem(h, IDC_DP_HANDMODE);
+    if (!cb || SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0)) return;
+    int hm = DpInt(L"mode", L"hand_mode", 0);
+    int want = 0;
+    if (hm == 1) want = 1;
+    else if (hm == 3) want = 2;
+    else if (hm == 2) want = 3;
+    if ((int)SendMessageW(cb, CB_GETCURSEL, 0, 0) != want) {
         g_dpLoading = true;
-
-        auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int cx, int cy, int id) -> HWND {
-            HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, x, y, cx, cy, h,
-                                     (HMENU)(INT_PTR)id, NULL, NULL);
-            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
-            return c;
-        };
-
-        HWND b1 = mk(L"BUTTON", L"桌面显示", BS_GROUPBOX, 12, 8, 616, 404, 0);
-        HWND b2 = mk(L"BUTTON", L"头部跟随", BS_GROUPBOX, 12, 424, 616, 168, 0);
-        HWND b3 = mk(L"BUTTON", L"快捷键", BS_GROUPBOX, 12, 604, 616, 92, 0);
-        SendMessageW(b1, WM_SETFONT, (WPARAM)fb, TRUE);
-        SendMessageW(b2, WM_SETFONT, (WPARAM)fb, TRUE);
-        SendMessageW(b3, WM_SETFONT, (WPARAM)fb, TRUE);
-
-        HWND chkShow = mk(L"BUTTON", L"显示桌面", BS_AUTOCHECKBOX, 26, 32, 130, 22, IDC_DP_SHOW);
-        HWND chkHud = mk(L"BUTTON", L"监控窗口", BS_AUTOCHECKBOX, 176, 32, 130, 22, IDC_DP_HUD);
-
-        mk(L"STATIC", L"背景", SS_LEFT, 26, 60, 40, 20, 0);
-        g_dpBgCombo = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 66, 56, 150, 300, IDC_DP_BG);
-
-        HWND cbKind = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 222, 56, 130, 200, IDC_DP_BGKIND);
-        SendMessageW(cbKind, CB_ADDSTRING, 0, (LPARAM)L"360° 2D");
-        SendMessageW(cbKind, CB_ADDSTRING, 0, (LPARAM)L"180° 2D");
-        SendMessageW(cbKind, CB_ADDSTRING, 0, (LPARAM)L"360° 立体(左右)");
-        SendMessageW(cbKind, CB_ADDSTRING, 0, (LPARAM)L"180° 立体(左右)");
-
-        mk(L"BUTTON", L"导入图片…", BS_PUSHBUTTON | BS_OWNERDRAW, 360, 54, 110, 26, IDC_DP_BGPICK);
-
-        mk(L"STATIC", L"3D 模式", SS_LEFT, 26, 90, 60, 20, 0);
-        HWND cbS3d = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 92, 86, 150, 200, IDC_DP_S3D);
-        SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"2D（两眼同画面）");
-        SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"左右并排（半宽）");
-        SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"左右并排（全宽）");
-        SendMessageW(cbS3d, CB_ADDSTRING, 0, (LPARAM)L"上下并排");
-
-        mk(L"STATIC", L"投影屏幕", SS_LEFT, 26, 120, 60, 20, 0);
-        g_dpMonCombo = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 92, 116, 310, 240, IDC_DP_MONITOR);
-        mk(L"BUTTON", L"刷新", BS_PUSHBUTTON | BS_OWNERDRAW, 410, 114, 64, 26, IDC_DP_MONREF);
-
-        mk(L"STATIC", L"窗口位置", SS_LEFT, 26, 452, 76, 20, 0);
-        HWND cbFollow = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 104, 448, 170, 200, IDC_DP_FOLLOW);
-        SendMessageW(cbFollow, CB_ADDSTRING, 0, (LPARAM)L"跟随头部");
-        SendMessageW(cbFollow, CB_ADDSTRING, 0, (LPARAM)L"悬停（固定空间）");
-
-
-        mk(L"STATIC", L"桌面平移", SS_LEFT, 26, 152, 60, 20, 0);
-        // 十字形：上 / 左·回中·右 / 下
-        mk(L"BUTTON", L"↑",   BS_PUSHBUTTON | BS_OWNERDRAW, 118, 166, 44, 26, IDC_DP_PAN_U);
-        mk(L"BUTTON", L"←",   BS_PUSHBUTTON | BS_OWNERDRAW,  72, 196, 44, 26, IDC_DP_PAN_L);
-        mk(L"BUTTON", L"回中", BS_PUSHBUTTON | BS_OWNERDRAW, 118, 196, 44, 26, IDC_DP_PAN_C);
-        mk(L"BUTTON", L"→",   BS_PUSHBUTTON | BS_OWNERDRAW, 164, 196, 44, 26, IDC_DP_PAN_R);
-        mk(L"BUTTON", L"↓",   BS_PUSHBUTTON | BS_OWNERDRAW, 118, 226, 44, 26, IDC_DP_PAN_D);
-
-        for (int i = 0; i < kDpSliderCount; i++) {
-            const DpSliderDef& d = kDpSliders[i];
-            mk(L"STATIC", d.label, SS_LEFT, d.x, d.y, 200, 20, IDC_DP_SLLBL_BASE + i);
-            HWND tb = mk(L"msctls_trackbar32", L"", TBS_HORZ | TBS_NOTICKS,
-                         d.x, d.y + 20, 230, 26, IDC_DP_SL_BASE + i);
-            SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, (int)((d.hi - d.lo) * d.div)));
-            // 点击轨道/方向键只走 1 个单位（默认是量程的 1/5，一跳太多）
-            SendMessageW(tb, TBM_SETPAGESIZE, 0, d.div);        // 点击轨道 = 1 个单位
-            SendMessageW(tb, TBM_SETLINESIZE, 0, d.div / 10);   // 滚轮/方向键 = 0.1 个单位
-            double v = DpFloat(d.sec, d.key, d.def) / DpSliderMul(i);
-            if (v < d.lo) v = d.lo;
-            if (v > d.hi) v = d.hi;
-            SendMessageW(tb, TBM_SETPOS, TRUE, (int)((v - d.lo) * d.div + 0.5));
-            mk(L"STATIC", L"", SS_RIGHT, d.x + 238, d.y, 46, 20, IDC_DP_VAL_BASE + i);
-        }
-
-        std::wstring sum; DpHotkeySummary(&sum);
-        mk(L"STATIC", sum.c_str(), SS_LEFT, 26, 630, 396, 20, 0);
-        mk(L"BUTTON", L"自定义快捷键…", BS_PUSHBUTTON | BS_OWNERDRAW, 436, 624, 178, 32, IDC_DP_HKEDIT);
-
-        mk(L"BUTTON", L"定位重置（当前朝向=正前方）", BS_PUSHBUTTON | BS_OWNERDRAW, 12, 708, 260, 32, IDC_DP_ZERO);
-        // 自动重置定位开关：放在"定位重置"按钮旁边
-        HWND chkAutoRezero = mk(L"BUTTON", L"快速点头触发重置", BS_AUTOCHECKBOX, 292, 714, 240, 22, IDC_DP_AUTOREZERO);
-        mk(L"BUTTON", L"关闭", BS_PUSHBUTTON | BS_OWNERDRAW, 506, 708, 110, 32, IDC_DP_CLOSE);
-
-        // 初值
-        SendMessageW(chkShow, BM_SETCHECK, DpFloat(L"display", L"opacity", 1.0) > 0.01 ? BST_CHECKED : BST_UNCHECKED, 0);
-        SendMessageW(chkHud, BM_SETCHECK, DpInt(L"hud", L"panel", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
-        DpFillBgCombo(h);
-        DpFillMonitorCombo(h);
-        SendMessageW(cbKind, CB_SETCURSEL, DpInt(L"background", L"pano_kind", 0), 0);
-        SendMessageW(cbS3d, CB_SETCURSEL, DpInt(L"s3d", L"mode", 0), 0);
-        SendMessageW(cbFollow, CB_SETCURSEL, DpInt(L"mode", L"follow", 1) ? 0 : 1, 0);
-        SendMessageW(chkAutoRezero, BM_SETCHECK, DpInt(L"imu", L"auto_rezero", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
-        DpRefreshFollowSliders(h);
-
-        DpRefreshValueLabels(h);
+        SendMessageW(cb, CB_SETCURSEL, want, 0);
         g_dpLoading = false;
-        SetTimer(h, 1, 300, NULL);
-        SetTimer(h, 2, 70, NULL);
-        return 0;
+        DpSyncHandModeButtons(h);
     }
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = (HDC)w;
-        SetBkMode(dc, OPAQUE);
-        SetBkColor(dc, ThBg());
-        SetTextColor(dc, ThText());
-        return (LRESULT)(g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1));
+}
+
+static void DpShowPage(HWND h, bool show) {
+    g_dpPageVisible = show;
+    int cmd = show ? SW_SHOW : SW_HIDE;
+    for (size_t i = 0; i < g_dpCtrls.size(); i++) {
+        if (g_dpCtrls[i]) ShowWindow(g_dpCtrls[i], cmd);
     }
-    case WM_CTLCOLORBTN: {
-        LONG st = GetWindowLongW((HWND)l, GWL_STYLE);
-        if ((st & BS_TYPEMASK) == BS_GROUPBOX) return (LRESULT)GetStockObject(NULL_BRUSH);
-        HDC dc = (HDC)w;
-        SetTextColor(dc, ThText());
-        SetBkColor(dc, ThBg());
-        SetBkMode(dc, OPAQUE);
-        return (LRESULT)(g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1));
+    if (show) {
+        DpRefreshMonitorChecks(h);
+        DpSyncBgSelection();
+        DpRefreshFollowSliders(h);
+        DpSyncHandModeButtons(h);
     }
-    case WM_DRAWITEM:
-        return DrawFlatButton((const DRAWITEMSTRUCT*)l);
-    case WM_HSCROLL:
-        if (g_dpLoading) return 0;
-        DpRefreshValueLabels(h);
-        g_dpPending = true;
-        return 0;
-    case WM_COMMAND: {
-        int id = LOWORD(w);
-        if (g_dpLoading) return 0;
-        switch (id) {
-        case IDC_DP_SHOW:
-            DpSetFloat(L"display", L"opacity",
-                       SendDlgItemMessageW(h, IDC_DP_SHOW, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1.0 : 0.0);
-            break;
-        case IDC_DP_AUTOREZERO:
-            DpSetInt(L"imu", L"auto_rezero",
-                     SendDlgItemMessageW(h, IDC_DP_AUTOREZERO, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
-            break;
-        case IDC_DP_HUD: {
-            // 监控窗口显隐：写 [hud] panel，桌面模式热重载后立即生效
-            int on = SendDlgItemMessageW(h, IDC_DP_HUD, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
-            DpSetInt(L"hud", L"panel", on);
-            DpSetInt(L"hud", L"keys", on);
-            break;
-        }
-        case IDC_DP_BG: {
-            if (HIWORD(w) != CBN_SELCHANGE) break;
-            int s = (int)SendDlgItemMessageW(h, IDC_DP_BG, CB_GETCURSEL, 0, 0);
-            if (s == 0)      { DpSetInt(L"background", L"mode", 1); }                       // 渐变天空
-            else if (s == 1) {
+}
+
+static void DpPaintPage(HDC dc, int contentX, int contentW, int H) {
+    DpLayout l = CalcDpLayout(contentX, contentW, H);
+    DrawCard(dc, l.monCard.left,   l.monCard.top,   l.monCard.right - l.monCard.left,   l.monCard.bottom - l.monCard.top,   L"投屏屏幕（勾选即显示，支持多屏）");
+    DrawCard(dc, l.paramCard.left, l.paramCard.top, l.paramCard.right - l.paramCard.left, l.paramCard.bottom - l.paramCard.top, L"画面与空间参数");
+    DrawCard(dc, l.envCard.left,   l.envCard.top,   l.envCard.right - l.envCard.left,   l.envCard.bottom - l.envCard.top,   L"环境、3D 与交互控制");
+}
+
+static bool DpIsControl(HWND ctrl) {
+    int id = GetDlgCtrlID(ctrl);
+    return (id >= 1200 && id <= 1499);
+}
+
+static bool DpHandleCommand(HWND h, WPARAM w) {
+    int id = LOWORD(w);
+    if (id < 1200 || id > 1499) return false;
+    if (g_dpLoading) return true;
+    if (id >= IDC_DP_MON_CHK_BASE && id < IDC_DP_MON_CHK_BASE + kDpMaxMonChecks) {
+        DpSaveSelectedMonitors(h, id);
+        return true;
+    }
+    switch (id) {
+    case IDC_DP_SHOW:
+        DpSetFloat(L"display", L"opacity",
+                   SendDlgItemMessageW(h, IDC_DP_SHOW, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1.0 : 0.0);
+        return true;
+    case IDC_DP_AUTOREZERO:
+        DpSetInt(L"imu", L"auto_rezero",
+                 SendDlgItemMessageW(h, IDC_DP_AUTOREZERO, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+        return true;
+    case IDC_DP_HUD: {
+        int on = SendDlgItemMessageW(h, IDC_DP_HUD, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
+        DpSetInt(L"hud", L"panel", on);
+        DpSetInt(L"hud", L"keys", on);
+        return true;
+    }
+    case IDC_DP_BG: {
+        if (HIWORD(w) != CBN_SELCHANGE) return true;
+        int s = (int)SendDlgItemMessageW(h, IDC_DP_BG, CB_GETCURSEL, 0, 0);
+        if (s == 0) {
+            DpSetInt(L"background", L"mode", 1);
+            DpSetInt(L"background", L"last_mode", 1);
+        } else if (s == 1) {
+            DpSetInt(L"background", L"mode", 0);
+            DpSetInt(L"background", L"venv", 3);
+            DpSetInt(L"background", L"last_mode", 0);
+            DpSetInt(L"background", L"last_venv", 3);
+            WritePrivateProfileStringW(L"background", L"panorama", L"", g_dpIni.c_str());
+        } else if (s == 2) {
+            DpSetInt(L"background", L"mode", 2);
+            DpSetInt(L"background", L"last_mode", 2);
+        } else if (s == 3) {
+            DpSetInt(L"background", L"mode", 3);
+        } else {
+            std::vector<std::wstring> list = DpPanoList();
+            int i = s - 4;
+            if (i >= 0 && i < (int)list.size()) {
                 DpSetInt(L"background", L"mode", 0);
-                DpSetInt(L"background", L"venv", 3);
-                WritePrivateProfileStringW(L"background", L"panorama", L"", g_dpIni.c_str());
+                DpSetInt(L"background", L"venv", 2);
+                DpSetInt(L"background", L"last_mode", 0);
+                DpSetInt(L"background", L"last_venv", 2);
+                WritePrivateProfileStringW(L"background", L"panorama", list[i].c_str(), g_dpIni.c_str());
             }
-            else if (s == 2) {                                                              // 纯黑背景（着色器直出纯黑）
-                DpSetInt(L"background", L"mode", 2);
-            }
-            else if (s == 3) {                                                              // 6DoF 套件双目摄像头透视
-                DpSetInt(L"background", L"mode", 3);
-            }
-            else {
-                std::vector<std::wstring> list = DpPanoList();
-                int i = s - 4;
-                if (i >= 0 && i < (int)list.size()) {
-                    DpSetInt(L"background", L"mode", 0);
-                    DpSetInt(L"background", L"venv", 2);
-                    WritePrivateProfileStringW(L"background", L"panorama", list[i].c_str(), g_dpIni.c_str());
-                }
-            }
-            break;
         }
-        case IDC_DP_BGKIND:
-            if (HIWORD(w) != CBN_SELCHANGE) break;
-            DpSetInt(L"background", L"pano_kind", (int)SendDlgItemMessageW(h, IDC_DP_BGKIND, CB_GETCURSEL, 0, 0));
-            break;
-        case IDC_DP_BGPICK: DpPickBackground(h); break;
-        case IDC_DP_S3D:
-            if (HIWORD(w) != CBN_SELCHANGE) break;
+        return true;
+    }
+    case IDC_DP_BGPICK:
+        DpShowBgImportMenu(h);
+        return true;
+    case IDC_DP_S3D:
+        if (HIWORD(w) == CBN_SELCHANGE)
             DpSetInt(L"s3d", L"mode", (int)SendDlgItemMessageW(h, IDC_DP_S3D, CB_GETCURSEL, 0, 0));
-            break;
-        case IDC_DP_MONITOR: {
-            if (HIWORD(w) != CBN_SELCHANGE) break;
-            int s = (int)SendDlgItemMessageW(h, IDC_DP_MONITOR, CB_GETCURSEL, 0, 0);
-            if (s >= 0 && s < (int)g_dpMonitors.size()) {
-                DpSetInt(L"display", L"monitor", s);
-                WritePrivateProfileStringW(L"display", L"monitor_device", g_dpMonitors[s].device.c_str(), g_dpIni.c_str());
+        return true;
+    case IDC_DP_MONREF:
+        DpPushGlassesToOuterEdge();
+        DpRefreshMonitorChecks(h);
+        SetMsg(L"已刷新显示器列表");
+        return true;
+    case IDC_DP_WIN_DISP:
+        ShellExecuteW(h, L"open", L"ms-settings:display", NULL, NULL, SW_SHOWNORMAL);
+        SetMsg(L"已打开 Windows 显示屏管理设置");
+        return true;
+    case IDC_DP_VD_ADD: {
+        int reqW = 1920, reqH = 1080;
+        if (!DpShowAddVirtualDialog(h, &reqW, &reqH)) return true;
+        int serial = 1;
+        for (int s = 1; s <= 4; s++) {
+            bool used = false;
+            for (size_t i = 0; i < g_dpVirtDisps.size(); i++) {
+                if (g_dpVirtDisps[i].serial == s) { used = true; break; }
             }
-            break;
+            if (!used) { serial = s; break; }
         }
-        case IDC_DP_MONREF:
-            DpFillMonitorCombo(h);
-            break;
-        case IDC_DP_FOLLOW:
-            if (HIWORD(w) != CBN_SELCHANGE) break;
+        g_dpVdBeforeDevs.clear();
+        for (size_t i = 0; i < g_dpMonitors.size(); i++) g_dpVdBeforeDevs.push_back(g_dpMonitors[i].device);
+        g_dpPendingVd = DpVirtualDisp();
+        g_dpPendingVd.serial = serial;
+        g_dpPendingVd.w = reqW;
+        g_dpPendingVd.h = reqH;
+        g_dpPendingVd.hasPos = false;
+        g_dpPendingVd.checked = true;
+        g_dpHasPendingVd = true;
+        std::wstring msg;
+        if (PlugInVirtualDisplayBySerial(serial, msg)) {
+            g_dpVdRefreshAt = GetTickCount64() + 900;
+            g_dpVdRetriesLeft = 5;
+        } else {
+            g_dpHasPendingVd = false;
+        }
+        SetMsg(msg);
+        return true;
+    }
+    case IDC_DP_VD_DEL: {
+        DpShowRemoveVirtualDialog(h);
+        return true;
+    }
+    case IDC_DP_FOLLOW:
+        if (HIWORD(w) == CBN_SELCHANGE) {
             DpSetInt(L"mode", L"follow", (int)SendDlgItemMessageW(h, IDC_DP_FOLLOW, CB_GETCURSEL, 0, 0) == 0 ? 1 : 0);
             DpRefreshFollowSliders(h);
-            break;
-        case IDC_DP_HUDPOS:
-            if (HIWORD(w) != CBN_SELCHANGE) break;
-            DpSetInt(L"hud", L"pos", (int)SendDlgItemMessageW(h, IDC_DP_HUDPOS, CB_GETCURSEL, 0, 0));
-            break;
-        case IDC_DP_PAN_L: case IDC_DP_PAN_R: case IDC_DP_PAN_U: case IDC_DP_PAN_D: case IDC_DP_PAN_C:
-            DpPanStep(id);
-            break;
-        case IDC_DP_HKEDIT: OpenHotkeyEditor(h); break;
-        case IDC_DP_ZERO:
-            WritePrivateProfileStringW(L"debug", L"cmd", L"rezero", g_dpIni.c_str());
-            break;
-        case IDC_DP_CLOSE: DestroyWindow(h); break;
         }
-        return 0;
+        return true;
+    case IDC_DP_HANDMODE:
+        if (HIWORD(w) == CBN_SELCHANGE) {
+            int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel > 3) sel = 0;
+            static const int kComboToHm[4] = { 0, 1, 3, 2 };
+            static const wchar_t* nm[4] = { L"关闭", L"6DoF 手柄", L"3DoF 手柄 (CF20)", L"头手交互 (头瞄+手势)" };
+            DpSetInt(L"mode", L"hand_mode", kComboToHm[sel]);
+            DpSyncHandModeButtons(h);
+            SetMsg(Fmt(L"交互模式：%ls", nm[sel]));
+        }
+        return true;
+    case IDC_DP_CTRLBIND: {
+        int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
+        if (sel == 2) DpShowCf20BindDialog(h);
+        else          DpShowCtrlBindDialog(h);
+        return true;
     }
-    case WM_TIMER:
-        if (w == 2) {                    // 按住平移按钮 → 连续触发
-            if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
-                int hit = DpHitPanButton(h);
-                if (hit > 0) { DpPanStep(hit); return 0; }
+    case IDC_DP_CF20PAIR:
+        DpShowCf20PairDialog(h);
+        return true;
+    case IDC_DP_HKEDIT:
+        OpenHotkeyEditor(h);
+        return true;
+    case IDC_DP_ZERO:
+        WritePrivateProfileStringW(L"debug", L"cmd", L"rezero", g_dpIni.c_str());
+        SetMsg(L"已下发定位重置（桌面正在回到正中心）");
+        return true;
+    }
+    return false;
+}
+
+static void DpHandleHScroll(HWND h, WORD reqCode) {
+    if (g_dpLoading) return;
+    DpRefreshValueLabels(h);
+    ULONGLONG now = GetTickCount64();
+    if (reqCode == TB_ENDTRACK || reqCode == TB_THUMBPOSITION || (now - g_dpLastWrite >= 40)) {
+        g_dpPending = false;
+        g_dpLastWrite = now;
+        DpWriteAllSliders(h);
+    } else {
+        g_dpPending = true;
+    }
+}
+
+int g_dpVdOrderIdx = 0;
+
+struct DpDevModeInfo { std::wstring dev; DEVMODEW dm; bool isGlasses; bool isPrimary; };
+
+static std::vector<DpDevModeInfo> DpEnumAllAttachedModes() {
+    std::vector<DpDevModeInfo> all;
+    DISPLAY_DEVICEW dd; ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) { ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd); continue; }
+        DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) { ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd); continue; }
+        DpDevModeInfo info;
+        info.dev = dd.DeviceName;
+        info.dm = dm;
+        info.isPrimary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+        info.isGlasses = ((dm.dmPelsWidth == 3200 && dm.dmPelsHeight == 1600) || (dm.dmPelsWidth == 1600 && dm.dmPelsHeight == 3200));
+        if (!info.isGlasses) {
+            DISPLAY_DEVICEW md; ZeroMemory(&md, sizeof(md)); md.cb = sizeof(md);
+            if (EnumDisplayDevicesW(dd.DeviceName, 0, &md, 0)) {
+                std::wstring ms = std::wstring(md.DeviceString) + L" " + md.DeviceID;
+                for (size_t k = 0; k < ms.size(); k++) ms[k] = (wchar_t)towupper(ms[k]);
+                if (ms.find(L"HUAWEI") != std::wstring::npos || ms.find(L"HWV") != std::wstring::npos || ms.find(L"AV03") != std::wstring::npos)
+                    info.isGlasses = true;
+            }
+        }
+        all.push_back(info);
+        ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
+    }
+    return all;
+}
+
+// 始终把头显屏放在所有安全屏最右侧最底端外边缘（仅与最右屏底角轻微相切，Windows 不会弹回，且绝不影响任意桌面屏间的鼠标移动）
+static void DpPushGlassesToOuterEdge() {
+    auto all = DpEnumAllAttachedModes();
+    int glassesIdx = -1, rightMostIdx = -1;
+    LONG maxX = -1000000;
+    for (size_t i = 0; i < all.size(); i++) {
+        if (all[i].isGlasses) { glassesIdx = (int)i; continue; }
+        LONG r = all[i].dm.dmPosition.x + (LONG)all[i].dm.dmPelsWidth;
+        if (rightMostIdx < 0 || r > maxX) { maxX = r; rightMostIdx = (int)i; }
+    }
+    if (glassesIdx < 0 || rightMostIdx < 0) return;
+    LONG gx = maxX;
+    LONG gy = all[rightMostIdx].dm.dmPosition.y + (LONG)all[rightMostIdx].dm.dmPelsHeight - 16;
+    if (labs(all[glassesIdx].dm.dmPosition.x - gx) <= 4 && labs(all[glassesIdx].dm.dmPosition.y - gy) <= 4) return;
+    all[glassesIdx].dm.dmPosition.x = gx;
+    all[glassesIdx].dm.dmPosition.y = gy;
+    all[glassesIdx].dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    ChangeDisplaySettingsExW(all[glassesIdx].dev.c_str(), &all[glassesIdx].dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL);
+}
+
+static bool DpPickSupportedMode(const std::wstring& dev, int wantW, int wantH, DEVMODEW* outDm, bool* exactOut) {
+    if (exactOut) *exactOut = false;
+    DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
+    bool haveBest = false;
+    DEVMODEW bestDm; ZeroMemory(&bestDm, sizeof(bestDm));
+    double bestScore = 1e30;
+    for (DWORD i = 0; EnumDisplaySettingsW(dev.c_str(), i, &dm); i++) {
+        if (dm.dmBitsPerPel < 32) { ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm); continue; }
+        if ((int)dm.dmPelsWidth == wantW && (int)dm.dmPelsHeight == wantH) {
+            if (!haveBest || !(*exactOut) || dm.dmDisplayFrequency > bestDm.dmDisplayFrequency) {
+                bestDm = dm;
+                haveBest = true;
+                if (exactOut) *exactOut = true;
+            }
+        } else if (!(exactOut && *exactOut)) {
+            double dw = (double)dm.dmPelsWidth - (double)wantW;
+            double dh = (double)dm.dmPelsHeight - (double)wantH;
+            double score = dw * dw + dh * dh;
+            if (!haveBest || score < bestScore) {
+                bestScore = score;
+                bestDm = dm;
+                haveBest = true;
+            }
+        }
+        ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
+    }
+    if (haveBest && outDm) *outDm = bestDm;
+    return haveBest;
+}
+
+// 为新建/恢复的虚拟屏应用分辨率与位置（新建按「右 -> 左 -> 上 -> 下」，恢复按记忆坐标），并把眼镜屏推至最边缘
+static const wchar_t* DpArrangeNewVirtualMonitor(const std::wstring& newDev, int wantW, int wantH,
+                                                 bool useSavedPos, LONG savedX, LONG savedY,
+                                                 int* actualWOut, int* actualHOut, LONG* outPosX, LONG* outPosY) {
+    auto all = DpEnumAllAttachedModes();
+    int newIdx = -1, glassesIdx = -1;
+    LONG minX = 0, maxX = 1920, minY = 0, maxY = 1080;
+    bool haveSafe = false;
+    for (size_t i = 0; i < all.size(); i++) {
+        if (_wcsicmp(all[i].dev.c_str(), newDev.c_str()) == 0) { newIdx = (int)i; continue; }
+        if (all[i].isGlasses) { glassesIdx = (int)i; continue; }
+        LONG l = all[i].dm.dmPosition.x;
+        LONG t = all[i].dm.dmPosition.y;
+        LONG r = l + (LONG)all[i].dm.dmPelsWidth;
+        LONG b = t + (LONG)all[i].dm.dmPelsHeight;
+        if (!haveSafe) { minX = l; maxX = r; minY = t; maxY = b; haveSafe = true; }
+        else {
+            if (l < minX) minX = l; if (r > maxX) maxX = r;
+            if (t < minY) minY = t; if (b > maxY) maxY = b;
+        }
+    }
+    if (newIdx < 0) return L"右侧";
+
+    // 分辨率设置：先尝试目标分辨率，若驱动未列出则选择最接近的支持模式
+    DEVMODEW targetDm = all[newIdx].dm;
+    if (wantW >= 640 && wantH >= 480) {
+        DEVMODEW matched; bool exact = false;
+        if (DpPickSupportedMode(newDev, wantW, wantH, &matched, &exact) && exact) {
+            targetDm = matched;
+        } else {
+            targetDm.dmPelsWidth = (DWORD)wantW;
+            targetDm.dmPelsHeight = (DWORD)wantH;
+            targetDm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            if (ChangeDisplaySettingsExW(newDev.c_str(), &targetDm, NULL, CDS_TEST, NULL) != DISP_CHANGE_SUCCESSFUL) {
+                if (DpPickSupportedMode(newDev, wantW, wantH, &matched, &exact)) {
+                    targetDm = matched;
+                } else {
+                    targetDm = all[newIdx].dm;
+                }
+            }
+        }
+    }
+    LONG vW = (LONG)targetDm.dmPelsWidth;
+    LONG vH = (LONG)targetDm.dmPelsHeight;
+    LONG nx = maxX, ny = 0;
+    const wchar_t* dirName = L"右侧";
+    if (useSavedPos) {
+        nx = savedX; ny = savedY;
+        dirName = L"记忆位置";
+    } else {
+        int slot = g_dpVdOrderIdx % 4;
+        g_dpVdOrderIdx++;
+        if (slot == 0)      { nx = maxX;      ny = 0;         dirName = L"右侧"; }
+        else if (slot == 1) { nx = minX - vW; ny = 0;         dirName = L"左侧"; }
+        else if (slot == 2) { nx = 0;         ny = minY - vH; dirName = L"上方"; }
+        else                { nx = 0;         ny = maxY;      dirName = L"下方"; }
+    }
+
+    targetDm.dmPosition.x = nx;
+    targetDm.dmPosition.y = ny;
+    targetDm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | (targetDm.dmDisplayFrequency ? DM_DISPLAYFREQUENCY : 0);
+    ChangeDisplaySettingsExW(newDev.c_str(), &targetDm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    all[newIdx].dm = targetDm;
+
+    // 把眼镜屏挪到所有安全屏最右侧底角外边缘（绝不夹在桌面屏中间挡鼠标）
+    if (glassesIdx >= 0) {
+        int rightMostIdx = newIdx;
+        LONG nMaxX = nx + vW;
+        for (size_t i = 0; i < all.size(); i++) {
+            if ((int)i == glassesIdx) continue;
+            LONG r = all[i].dm.dmPosition.x + (LONG)all[i].dm.dmPelsWidth;
+            if (r > nMaxX) { nMaxX = r; rightMostIdx = (int)i; }
+        }
+        all[glassesIdx].dm.dmPosition.x = nMaxX;
+        all[glassesIdx].dm.dmPosition.y = all[rightMostIdx].dm.dmPosition.y + (LONG)all[rightMostIdx].dm.dmPelsHeight - 16;
+        all[glassesIdx].dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+        ChangeDisplaySettingsExW(all[glassesIdx].dev.c_str(), &all[glassesIdx].dm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
+    }
+    ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL);
+
+    if (actualWOut) *actualWOut = (int)vW;
+    if (actualHOut) *actualHOut = (int)vH;
+    if (outPosX) *outPosX = nx;
+    if (outPosY) *outPosY = ny;
+    return dirName;
+}
+
+// ---------------- 虚拟屏参数与位置记忆（退出自动移除，下次启动自动恢复） ----------------
+static void DpSyncLiveVirtualDisps() {
+    auto sel = DpReadSelectedMonitors();
+    for (size_t i = 0; i < g_dpVirtDisps.size(); i++) {
+        DpVirtualDisp& vd = g_dpVirtDisps[i];
+        if (vd.device.empty()) continue;
+        DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(vd.device.c_str(), ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+            vd.w = (int)dm.dmPelsWidth;
+            vd.h = (int)dm.dmPelsHeight;
+            vd.posX = dm.dmPosition.x;
+            vd.posY = dm.dmPosition.y;
+            vd.hasPos = true;
+        }
+        bool chk = false;
+        for (size_t j = 0; j < sel.size(); j++) {
+            if (_wcsicmp(sel[j].c_str(), vd.device.c_str()) == 0) { chk = true; break; }
+        }
+        vd.checked = chk;
+    }
+}
+
+static void DpSaveVirtualMemory() {
+    if (g_dpIni.empty()) g_dpIni = DpIniPath();
+    DpSyncLiveVirtualDisps();
+    DpSetInt(L"virtual_memory", L"count", (int)g_dpVirtDisps.size());
+    for (size_t i = 0; i < g_dpVirtDisps.size() && i < 4; i++) {
+        const DpVirtualDisp& vd = g_dpVirtDisps[i];
+        wchar_t key[32], val[128];
+        swprintf(key, 32, L"v%d", (int)i);
+        swprintf(val, 128, L"%d,%d,%d,%ld,%ld,%d", vd.serial, vd.w, vd.h, vd.posX, vd.posY, vd.checked ? 1 : 0);
+        WritePrivateProfileStringW(L"virtual_memory", key, val, g_dpIni.c_str());
+    }
+    for (size_t i = g_dpVirtDisps.size(); i < 4; i++) {
+        wchar_t key[32]; swprintf(key, 32, L"v%d", (int)i);
+        WritePrivateProfileStringW(L"virtual_memory", key, NULL, g_dpIni.c_str());
+    }
+}
+
+static void DpShutdownVirtualDisplays() {
+    if (g_dpVdShutdownDone) return;
+    g_dpVdShutdownDone = true;
+    if (!g_dpVirtDisps.empty()) {
+        DpSaveVirtualMemory();
+        std::wstring msg;
+        UnplugAllVirtualDisplays(msg);
+    }
+}
+
+static void DpBeginRestoreVirtualDisplays() {
+    if (g_dpIni.empty()) g_dpIni = DpIniPath();
+    int cnt = DpInt(L"virtual_memory", L"count", 0);
+    if (cnt <= 0) return;
+    if (cnt > 4) cnt = 4;
+    g_dpRestoreQueue.clear();
+    for (int i = 0; i < cnt; i++) {
+        wchar_t key[32], val[128] = {0};
+        swprintf(key, 32, L"v%d", i);
+        GetPrivateProfileStringW(L"virtual_memory", key, L"", val, 128, g_dpIni.c_str());
+        if (!val[0]) continue;
+        DpVirtualDisp vd;
+        int chk = 1;
+        long px = 0, py = 0;
+        if (swscanf(val, L"%d,%d,%d,%ld,%ld,%d", &vd.serial, &vd.w, &vd.h, &px, &py, &chk) >= 5) {
+            if (vd.serial < 1 || vd.serial > 4) vd.serial = i + 1;
+            vd.posX = (LONG)px; vd.posY = (LONG)py;
+            vd.hasPos = true;
+            vd.checked = (chk != 0);
+            g_dpRestoreQueue.push_back(vd);
+        }
+    }
+    if (!g_dpRestoreQueue.empty()) {
+        g_dpRestoringVd = true;
+        g_dpVdRefreshAt = GetTickCount64() + 700;
+    }
+}
+
+// ---------------- 自定义分辨率弹窗（+ 新建虚拟屏） ----------------
+struct DpAddVdDlgState {
+    HWND hwnd = NULL, cbPreset = NULL, edW = NULL, edH = NULL;
+    bool ok = false, done = false;
+    int w = 1920, h = 1080;
+};
+static DpAddVdDlgState* g_dpAddDlg = NULL;
+
+static LRESULT CALLBACK DpAddVdDlgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static const int kPresets[][2] = {
+        {1920, 1080}, {2560, 1440}, {2560, 1600}, {3840, 2160}, {1280, 720}, {1080, 1920}
+    };
+    switch (m) {
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == 3001 && HIWORD(w) == CBN_SELCHANGE && g_dpAddDlg) {
+            int sel = (int)SendMessageW(g_dpAddDlg->cbPreset, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < 6) {
+                wchar_t bw[16], bh[16];
+                swprintf(bw, 16, L"%d", kPresets[sel][0]);
+                swprintf(bh, 16, L"%d", kPresets[sel][1]);
+                SetWindowTextW(g_dpAddDlg->edW, bw);
+                SetWindowTextW(g_dpAddDlg->edH, bh);
             }
             return 0;
         }
-        if (g_dpPending) {
-            g_dpPending = false;
-            DpWriteAllSliders(h);
+        if (id == IDOK && g_dpAddDlg) {
+            wchar_t bw[32] = {0}, bh[32] = {0};
+            GetWindowTextW(g_dpAddDlg->edW, bw, 32);
+            GetWindowTextW(g_dpAddDlg->edH, bh, 32);
+            int vw = _wtoi(bw), vh = _wtoi(bh);
+            if (vw < 640 || vw > 7680 || vh < 480 || vh > 4320) {
+                MessageBoxW(h, L"请输入有效分辨率（宽度 640~7680，高度 480~4320）。", L"分辨率无效", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            g_dpAddDlg->w = vw; g_dpAddDlg->h = vh;
+            g_dpAddDlg->ok = true; g_dpAddDlg->done = true;
+            DestroyWindow(h);
+            return 0;
         }
-        DpSyncMonitorSelection();
-        DpSyncBgSelection();
-        return 0;
-    case WM_CLOSE: DestroyWindow(h); return 0;
-    case WM_DESTROY:
-        KillTimer(h, 1);
-        KillTimer(h, 2);
-        g_dpBgCombo = NULL;
-        g_dpMonCombo = NULL;
-        g_dpMonitors.clear();
-        g_dpWnd = NULL;
+        if (id == IDCANCEL && g_dpAddDlg) {
+            g_dpAddDlg->ok = false; g_dpAddDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpAddDlg) { g_dpAddDlg->ok = false; g_dpAddDlg->done = true; }
+        DestroyWindow(h);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
-static void OpenDesktopPanel(HWND owner) {
-    if (g_dpWnd && IsWindow(g_dpWnd)) { SetForegroundWindow(g_dpWnd); return; }
+static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH) {
     static bool reg = false;
     if (!reg) {
-        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
-        wc.lpfnWndProc = DeskPanelProc; wc.hInstance = GetModuleHandleW(NULL);
-        wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = g_brBg;
-        wc.lpszClassName = L"HwVRGlassLiteDeskPanel";
-        RegisterClassW(&wc); reg = true;
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpAddVdDlgProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.lpszClassName = L"HwVRVdAddDlg";
+        RegisterClassW(&wc);
+        reg = true;
     }
-    const int W = 640, H = 776;
-    g_dpWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"HwVRGlassLiteDeskPanel", L"桌面模式控制面板",
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                              CW_USEDEFAULT, CW_USEDEFAULT, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
-    ShowWindow(g_dpWnd, SW_SHOW);
-    CenterWindow(g_dpWnd);
+    DpAddVdDlgState st;
+    st.w = DpInt(L"virtual_memory", L"last_w", 1920);
+    st.h = DpInt(L"virtual_memory", L"last_h", 1080);
+    if (st.w < 640 || st.w > 7680) st.w = 1920;
+    if (st.h < 480 || st.h > 4320) st.h = 1080;
+    g_dpAddDlg = &st;
+
+    int W = 340, H = 200;
+    RECT orRect; GetWindowRect(owner, &orRect);
+    int x = orRect.left + ((orRect.right - orRect.left) - W) / 2;
+    int y = orRect.top + ((orRect.bottom - orRect.top) - H) / 2;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRVdAddDlg", L"新建虚拟显示器 — 分辨率设置",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    st.hwnd = dlg;
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+    mk(L"STATIC", L"常用预设：", SS_LEFT, 18, 20, 74, 20, 0);
+    st.cbPreset = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 16, 214, 220, 3001);
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"1920 × 1080 (1080p 16:9)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"2560 × 1440 (2K 16:9)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"2560 × 1600 (2K 16:10)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"3840 × 2160 (4K 16:9)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"1280 × 720 (720p 16:9)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"1080 × 1920 (竖屏 9:16)");
+    SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"自定义分辨率");
+    int initSel = 6;
+    if (st.w == 1920 && st.h == 1080) initSel = 0;
+    else if (st.w == 2560 && st.h == 1440) initSel = 1;
+    else if (st.w == 2560 && st.h == 1600) initSel = 2;
+    else if (st.w == 3840 && st.h == 2160) initSel = 3;
+    else if (st.w == 1280 && st.h == 720) initSel = 4;
+    else if (st.w == 1080 && st.h == 1920) initSel = 5;
+    SendMessageW(st.cbPreset, CB_SETCURSEL, initSel, 0);
+
+    mk(L"STATIC", L"自定义：", SS_LEFT, 18, 58, 74, 20, 0);
+    wchar_t bw[16], bh[16]; swprintf(bw, 16, L"%d", st.w); swprintf(bh, 16, L"%d", st.h);
+    st.edW = mk(L"EDIT", bw, WS_BORDER | ES_NUMBER | ES_CENTER, 96, 54, 88, 24, 3002);
+    mk(L"STATIC", L"×", SS_CENTER, 188, 58, 20, 20, 0);
+    st.edH = mk(L"EDIT", bh, WS_BORDER | ES_NUMBER | ES_CENTER, 212, 54, 88, 24, 3003);
+    mk(L"STATIC", L"注：若虚拟驱动不支持该自定义尺寸，将自动匹配最接近分辨率。", SS_LEFT, 18, 88, 294, 30, 0);
+    mk(L"BUTTON", L"确定创建", BS_DEFPUSHBUTTON, 134, 126, 86, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    228, 126, 82, 28, IDCANCEL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) { PostMessageW(dlg, WM_COMMAND, IDOK, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpAddDlg = NULL;
+    if (st.ok) {
+        DpSetInt(L"virtual_memory", L"last_w", st.w);
+        DpSetInt(L"virtual_memory", L"last_h", st.h);
+        if (outW) *outW = st.w;
+        if (outH) *outH = st.h;
+    }
+    return st.ok;
+}
+
+// ---------------- 勾选确认移除虚拟屏弹窗 ----------------
+struct DpDelVdItem { int serial; std::wstring device; std::wstring label; bool isForceAll; };
+struct DpDelVdDlgState {
+    std::vector<DpDelVdItem> items;
+    std::vector<HWND> checks;
+    std::vector<bool> selected;
+    bool ok = false, done = false;
+};
+static DpDelVdDlgState* g_dpDelDlg = NULL;
+
+static LRESULT CALLBACK DpDelVdDlgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == 3101 && g_dpDelDlg) {
+            for (size_t i = 0; i < g_dpDelDlg->checks.size(); i++)
+                SendMessageW(g_dpDelDlg->checks[i], BM_SETCHECK, BST_CHECKED, 0);
+            return 0;
+        }
+        if (id == IDOK && g_dpDelDlg) {
+            bool any = false;
+            g_dpDelDlg->selected.assign(g_dpDelDlg->checks.size(), false);
+            for (size_t i = 0; i < g_dpDelDlg->checks.size(); i++) {
+                if (SendMessageW(g_dpDelDlg->checks[i], BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    g_dpDelDlg->selected[i] = true;
+                    any = true;
+                }
+            }
+            if (!any) {
+                MessageBoxW(h, L"请先勾选至少一个要移除的虚拟显示器。", L"未勾选", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            g_dpDelDlg->ok = true; g_dpDelDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL && g_dpDelDlg) {
+            g_dpDelDlg->ok = false; g_dpDelDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpDelDlg) { g_dpDelDlg->ok = false; g_dpDelDlg->done = true; }
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void DpShowRemoveVirtualDialog(HWND owner) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpDelVdDlgProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.lpszClassName = L"HwVRVdDelDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    DpSyncLiveVirtualDisps();
+    DpDelVdDlgState st;
+    for (size_t i = 0; i < g_dpVirtDisps.size(); i++) {
+        const DpVirtualDisp& vd = g_dpVirtDisps[i];
+        DpDelVdItem it;
+        it.serial = vd.serial;
+        it.device = vd.device;
+        it.isForceAll = false;
+        wchar_t buf[160];
+        swprintf(buf, 160, L"虚拟屏 #%d  (%ls)  %dx%d", vd.serial, vd.device.empty() ? L"挂载中" : vd.device.c_str(), vd.w, vd.h);
+        it.label = buf;
+        st.items.push_back(it);
+    }
+    if (st.items.empty()) {
+        DpDelVdItem it;
+        it.serial = -1;
+        it.isForceAll = true;
+        it.label = L"强制移除全部虚拟显示器（驱动级清理）";
+        st.items.push_back(it);
+    }
+    g_dpDelDlg = &st;
+
+    int W = 380, H = 138 + (int)st.items.size() * 28;
+    RECT orRect; GetWindowRect(owner, &orRect);
+    int x = orRect.left + ((orRect.right - orRect.left) - W) / 2;
+    int y = orRect.top + ((orRect.bottom - orRect.top) - H) / 2;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRVdDelDlg", L"移除虚拟显示器 — 请勾选要移除的屏幕",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+    mk(L"STATIC", L"请勾选要移除的虚拟显示器，再点击「确认移除」：", SS_LEFT, 18, 16, 340, 20, 0);
+    for (size_t i = 0; i < st.items.size(); i++) {
+        HWND chk = mk(L"BUTTON", st.items[i].label.c_str(), BS_AUTOCHECKBOX, 22, 44 + (int)i * 28, 336, 22, 3200 + (int)i);
+        st.checks.push_back(chk);
+    }
+    int by = 56 + (int)st.items.size() * 28;
+    mk(L"BUTTON", L"全选",     BS_PUSHBUTTON,    18,  by, 68, 28, 3101);
+    mk(L"BUTTON", L"确认移除", BS_DEFPUSHBUTTON, 178, by, 88, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    274, by, 82, 28, IDCANCEL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpDelDlg = NULL;
+
+    if (!st.ok) return;
+
+    bool forceAll = false;
+    int checkedCnt = 0;
+    for (size_t i = 0; i < st.items.size(); i++) {
+        if (st.selected[i]) {
+            checkedCnt++;
+            if (st.items[i].isForceAll) forceAll = true;
+        }
+    }
+    std::wstring resMsg;
+    if (forceAll || (checkedCnt == (int)g_dpVirtDisps.size() && !g_dpVirtDisps.empty())) {
+        UnplugAllVirtualDisplays(resMsg);
+        g_dpVirtDisps.clear();
+        g_dpVdOrderIdx = 0;
+    } else {
+        int removed = 0;
+        for (size_t i = 0; i < st.items.size(); i++) {
+            if (!st.selected[i] || st.items[i].serial <= 0) continue;
+            std::wstring m1;
+            if (UnplugVirtualDisplayBySerial(st.items[i].serial, m1)) removed++;
+            for (size_t j = 0; j < g_dpVirtDisps.size(); ) {
+                if (g_dpVirtDisps[j].serial == st.items[i].serial) g_dpVirtDisps.erase(g_dpVirtDisps.begin() + j);
+                else j++;
+            }
+        }
+        resMsg = Fmt(L"已移除 %d 块勾选的虚拟显示器", removed);
+    }
+    WritePrivateProfileStringW(L"multi", L"virtual_devs", L"", DpIniPath().c_str());
+    DpSaveVirtualMemory();
+    g_dpVdBeforeDevs.clear();
+    g_dpVdRetriesLeft = 0;
+    g_dpVdRefreshAt = GetTickCount64() + 900;
+    SetMsg(resMsg);
+}
+
+static void DpHandleTimer(HWND h) {
+    ULONGLONG now = GetTickCount64();
+    if (g_dpPending) {
+        g_dpPending = false;
+        g_dpLastWrite = now;
+        DpWriteAllSliders(h);
+    }
+    // 定期同步虚拟屏实时分辨率与位置到记忆（捕获在 Windows 显示设置或 VR 内拖动后的最新位置）
+    if (!g_dpVirtDisps.empty() && !g_dpRestoringVd && !g_dpHasPendingVd && (now - g_dpLastMemSync > 4000)) {
+        g_dpLastMemSync = now;
+        DpSaveVirtualMemory();
+    }
+    if (g_dpVdRefreshAt > 0 && now >= g_dpVdRefreshAt) {
+        g_dpVdRefreshAt = 0;
+        // 启动恢复队列：尚未触发挂载时，按顺序挂载下一块记忆中的虚拟屏
+        if (g_dpRestoringVd && !g_dpHasPendingVd && !g_dpRestoreQueue.empty()) {
+            DpRefreshMonitorChecks(h);
+            g_dpVdBeforeDevs.clear();
+            for (size_t i = 0; i < g_dpMonitors.size(); i++) g_dpVdBeforeDevs.push_back(g_dpMonitors[i].device);
+            g_dpPendingVd = g_dpRestoreQueue.front();
+            g_dpRestoreQueue.erase(g_dpRestoreQueue.begin());
+            g_dpHasPendingVd = true;
+            std::wstring msg;
+            if (PlugInVirtualDisplayBySerial(g_dpPendingVd.serial, msg)) {
+                g_dpVdRefreshAt = now + 1000;
+                g_dpVdRetriesLeft = 6;
+                SetMsg(Fmt(L"正在自动恢复虚拟屏 #%d (%dx%d)…", g_dpPendingVd.serial, g_dpPendingVd.w, g_dpPendingVd.h));
+            } else {
+                g_dpHasPendingVd = false;
+                if (!g_dpRestoreQueue.empty()) g_dpVdRefreshAt = now + 500;
+                else g_dpRestoringVd = false;
+            }
+            return;
+        }
+
+        DpRefreshMonitorChecks(h);
+        if (!g_dpVdBeforeDevs.empty() && g_dpHasPendingVd) {
+            bool foundNew = false;
+            const wchar_t* lastDir = L"右侧";
+            int actW = g_dpPendingVd.w, actH = g_dpPendingVd.h;
+            LONG actX = g_dpPendingVd.posX, actY = g_dpPendingVd.posY;
+            for (size_t i = 0; i < g_dpMonitors.size() && i < (size_t)kDpMaxMonChecks; i++) {
+                bool existed = false;
+                for (size_t j = 0; j < g_dpVdBeforeDevs.size(); j++) {
+                    if (_wcsicmp(g_dpMonitors[i].device.c_str(), g_dpVdBeforeDevs[j].c_str()) == 0) {
+                        existed = true; break;
+                    }
+                }
+                if (!existed && g_dpMonChecks[i]) {
+                    lastDir = DpArrangeNewVirtualMonitor(g_dpMonitors[i].device,
+                                                         g_dpPendingVd.w, g_dpPendingVd.h,
+                                                         g_dpPendingVd.hasPos, g_dpPendingVd.posX, g_dpPendingVd.posY,
+                                                         &actW, &actH, &actX, &actY);
+                    g_dpPendingVd.device = g_dpMonitors[i].device;
+                    g_dpPendingVd.w = actW; g_dpPendingVd.h = actH;
+                    g_dpPendingVd.posX = actX; g_dpPendingVd.posY = actY;
+                    g_dpPendingVd.hasPos = true;
+                    g_dpVirtDisps.push_back(g_dpPendingVd);
+                    SendMessageW(g_dpMonChecks[i], BM_SETCHECK, g_dpPendingVd.checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                    foundNew = true;
+                    break;
+                }
+            }
+            if (foundNew) {
+                WritePrivateProfileStringW(L"multi", L"virtual_devs", L"", DpIniPath().c_str());
+                DpRefreshMonitorChecks(h);
+                // 恢复勾选状态并落盘
+                for (size_t i = 0; i < g_dpMonitors.size() && i < (size_t)kDpMaxMonChecks; i++) {
+                    if (_wcsicmp(g_dpMonitors[i].device.c_str(), g_dpPendingVd.device.c_str()) == 0 && g_dpMonChecks[i]) {
+                        SendMessageW(g_dpMonChecks[i], BM_SETCHECK, g_dpPendingVd.checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                    }
+                }
+                DpSaveSelectedMonitors(h, -1);
+                DpSaveVirtualMemory();
+                g_dpVdBeforeDevs.clear();
+                g_dpVdRetriesLeft = 0;
+                g_dpHasPendingVd = false;
+                if (g_dpRestoringVd && !g_dpRestoreQueue.empty()) {
+                    g_dpVdRefreshAt = now + 700;
+                } else {
+                    if (g_dpRestoringVd) {
+                        g_dpRestoringVd = false;
+                        SetMsg(Fmt(L"已自动恢复 %d 块记忆的虚拟屏（眼镜屏已保持在最边缘）", (int)g_dpVirtDisps.size()));
+                    } else {
+                        SetMsg(Fmt(L"新建虚拟屏 #%d (%dx%d) 已排布在%ls（眼镜屏已避让）",
+                                   g_dpPendingVd.serial, actW, actH, lastDir));
+                    }
+                }
+            } else if (g_dpVdRetriesLeft > 0) {
+                g_dpVdRetriesLeft--;
+                g_dpVdRefreshAt = now + 700;
+            } else {
+                g_dpVdBeforeDevs.clear();
+                g_dpHasPendingVd = false;
+                if (g_dpRestoringVd && !g_dpRestoreQueue.empty()) g_dpVdRefreshAt = now + 500;
+                else g_dpRestoringVd = false;
+            }
+        } else {
+            // 移除虚拟屏后的延迟刷新：确保眼镜屏保持在最边缘
+            DpPushGlassesToOuterEdge();
+            DpRefreshMonitorChecks(h);
+        }
+    }
+    if (g_dpPageVisible) {
+        DpSyncBgSelection();
+        DpSyncHandModeSelection(h);
+    }
+}
+
+// ---------------- 6DoF 手柄自定义按键对话框 ----------------
+struct DpCtrlBindState {
+    bool ok = false, done = false;
+    HWND chkGrip = NULL;
+    HWND cb[6] = {0};
+};
+static DpCtrlBindState* g_dpCbDlg = NULL;
+
+static LRESULT CALLBACK DpCtrlBindProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == 3201 && g_dpCbDlg) { // 恢复默认
+            SendMessageW(g_dpCbDlg->chkGrip, BM_SETCHECK, BST_CHECKED, 0);
+            const int defs[6] = { 7, 1, 2, 3, 4, 0 };
+            for (int i = 0; i < 6; i++) SendMessageW(g_dpCbDlg->cb[i], CB_SETCURSEL, defs[i], 0);
+            return 0;
+        }
+        if (id == IDOK && g_dpCbDlg) {
+            int grip = (SendMessageW(g_dpCbDlg->chkGrip, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            DpSetInt(L"ctrl_bind", L"grip_mod", grip);
+            const wchar_t* keys[6] = { L"trigger_click", L"stick_click", L"menu_click", L"home_long", L"secondary", L"primary" };
+            for (int i = 0; i < 6; i++) {
+                int sel = (int)SendMessageW(g_dpCbDlg->cb[i], CB_GETCURSEL, 0, 0);
+                if (sel < 0 || sel > 9) sel = 0;
+                DpSetInt(L"ctrl_bind", keys[i], sel);
+            }
+            g_dpCbDlg->ok = true;
+            g_dpCbDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL && g_dpCbDlg) {
+            g_dpCbDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpCbDlg) g_dpCbDlg->done = true;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void DpShowCtrlBindDialog(HWND owner) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpCtrlBindProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"HwVRDpCtrlBindDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    RECT pr = {0}; GetWindowRect(owner, &pr);
+    const int W = 440, H = 352;
+    int x = pr.left + ((pr.right - pr.left) - W) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
+
+    DpCtrlBindState st;
+    g_dpCbDlg = &st;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRDpCtrlBindDlg", L"6DoF 手柄自定义按键",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) -> HWND {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+
+    st.chkGrip = mk(L"BUTTON", L"握持键 (Grip) = Ctrl+Alt（射线直接拖屏 + 摇杆调单屏距/大小）", BS_AUTOCHECKBOX, 18, 16, W - 36, 22, 3210);
+    SendMessageW(st.chkGrip, BM_SETCHECK, DpInt(L"ctrl_bind", L"grip_mod", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    const wchar_t* rowLabels[6] = {
+        L"扳机键 (Trigger)",
+        L"摇杆按下 (Stick Click)",
+        L"菜单键短按 (Menu)",
+        L"菜单/Home 键长按 (0.75s)",
+        L"副键 (B / Y)",
+        L"主键 (A / X)"
+    };
+    const wchar_t* keys[6] = { L"trigger_click", L"stick_click", L"menu_click", L"home_long", L"secondary", L"primary" };
+    const int defs[6] = { 7, 1, 2, 3, 4, 0 };
+    const wchar_t* actNames[10] = {
+        L"无动作",
+        L"3D 合成轮转",
+        L"更换透视与背景",
+        L"重置定位",
+        L"鼠标右键",
+        L"显示/隐藏桌面",
+        L"跟随/悬停切换",
+        L"鼠标左键（点击/拖拽）",
+        L"系统音量 +",
+        L"系统音量 -"
+    };
+
+    for (int i = 0; i < 6; i++) {
+        int ry = 52 + i * 34;
+        mk(L"STATIC", rowLabels[i], SS_LEFT, 18, ry + 4, 178, 20, 0);
+        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 202, ry, 210, 260, 3220 + i);
+        for (int a = 0; a < 10; a++) SendMessageW(st.cb[i], CB_ADDSTRING, 0, (LPARAM)actNames[a]);
+        int cur = DpInt(L"ctrl_bind", keys[i], defs[i]);
+        if (cur < 0 || cur > 9) cur = defs[i];
+        SendMessageW(st.cb[i], CB_SETCURSEL, cur, 0);
+    }
+
+    int by = H - 72;
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 84, 28, 3201);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 236, by, 84, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    328, by, 84, 28, IDCANCEL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpCbDlg = NULL;
+    if (st.ok) SetMsg(L"已保存 6DoF 手柄按键映射（已热重载生效）");
+}
+
+// ---------------- 3DoF 手柄 (CF20) 自定义按键对话框 ----------------
+struct DpCf20BindState {
+    bool ok = false, done = false;
+    HWND cb[6] = {0};
+};
+static DpCf20BindState* g_dpCfBindDlg = NULL;
+
+static LRESULT CALLBACK DpCf20BindProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == 3251 && g_dpCfBindDlg) { // 恢复默认
+            const int defs[6] = { 7, 7, 4, 3, 8, 9 };
+            for (int i = 0; i < 6; i++) SendMessageW(g_dpCfBindDlg->cb[i], CB_SETCURSEL, defs[i], 0);
+            return 0;
+        }
+        if (id == IDOK && g_dpCfBindDlg) {
+            const wchar_t* keys[6] = { L"trigger", L"pad_click", L"back", L"home", L"vol_up", L"vol_down" };
+            for (int i = 0; i < 6; i++) {
+                int sel = (int)SendMessageW(g_dpCfBindDlg->cb[i], CB_GETCURSEL, 0, 0);
+                if (sel < 0 || sel > 9) sel = 0;
+                DpSetInt(L"cf20_bind", keys[i], sel);
+            }
+            g_dpCfBindDlg->ok = true;
+            g_dpCfBindDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL && g_dpCfBindDlg) {
+            g_dpCfBindDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpCfBindDlg) g_dpCfBindDlg->done = true;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void DpShowCf20BindDialog(HWND owner) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpCf20BindProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"HwVRDpCf20BindDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    RECT pr = {0}; GetWindowRect(owner, &pr);
+    const int W = 440, H = 318;
+    int x = pr.left + ((pr.right - pr.left) - W) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
+
+    DpCf20BindState st;
+    g_dpCfBindDlg = &st;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRDpCf20BindDlg", L"3DoF 手柄 (CF20) 自定义按键",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) -> HWND {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+
+    const wchar_t* rowLabels[6] = {
+        L"扳机键 (Trigger)",
+        L"触控盘按压 (Touchpad Click)",
+        L"返回键 (Back)",
+        L"主页键 (Home)",
+        L"音量 + (Vol+)",
+        L"音量 - (Vol-)"
+    };
+    const wchar_t* keys[6] = { L"trigger", L"pad_click", L"back", L"home", L"vol_up", L"vol_down" };
+    const int defs[6] = { 7, 7, 4, 3, 8, 9 };
+    const wchar_t* actNames[10] = {
+        L"无动作",
+        L"3D 合成轮转",
+        L"更换透视与背景",
+        L"重置定位",
+        L"鼠标右键",
+        L"显示/隐藏桌面",
+        L"跟随/悬停切换",
+        L"鼠标左键（点击/拖拽）",
+        L"系统音量 +",
+        L"系统音量 -"
+    };
+
+    for (int i = 0; i < 6; i++) {
+        int ry = 18 + i * 34;
+        mk(L"STATIC", rowLabels[i], SS_LEFT, 18, ry + 4, 184, 20, 0);
+        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 206, ry, 206, 260, 3260 + i);
+        for (int a = 0; a < 10; a++) SendMessageW(st.cb[i], CB_ADDSTRING, 0, (LPARAM)actNames[a]);
+        int cur = DpInt(L"cf20_bind", keys[i], defs[i]);
+        if (cur < 0 || cur > 9) cur = defs[i];
+        SendMessageW(st.cb[i], CB_SETCURSEL, cur, 0);
+    }
+
+    int by = H - 72;
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 84, 28, 3251);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 236, by, 84, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    328, by, 84, 28, IDCANCEL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpCfBindDlg = NULL;
+    if (st.ok) SetMsg(L"已保存 3DoF 手柄按键映射（已热重载生效）");
+}
+
+// ---------------- 3DoF 手柄 (CF20) 蓝牙配对 / 目标 MAC 绑定对话框 ----------------
+struct DpCf20PairState {
+    bool done = false;
+    HWND list = NULL;
+    HWND editMac = NULL;
+    HWND lblStatus = NULL;
+    std::vector<std::wstring> macs;
+    std::wstring scanIni;
+};
+static DpCf20PairState* g_dpCfDlg = NULL;
+
+static std::wstring DpCf20ScanIniPath() {
+    size_t p = g_dpIni.find_last_of(L"\\/");
+    std::wstring dir = (p == std::wstring::npos) ? L"." : g_dpIni.substr(0, p);
+    return dir + L"\\cf20_scan.ini";
+}
+
+static void DpCf20ReloadScanList(DpCf20PairState* st) {
+    if (!st || !st->list) return;
+    SendMessageW(st->list, LB_RESETCONTENT, 0, 0);
+    st->macs.clear();
+    int cnt = (int)GetPrivateProfileIntW(L"scan", L"count", 0, st->scanIni.c_str());
+    if (cnt <= 0) {
+        SendMessageW(st->list, LB_ADDSTRING, 0, (LPARAM)L"（暂未扫描到蓝牙设备，请唤醒 3DoF 手柄后点「扫描蓝牙」）");
+        return;
+    }
+    for (int i = 0; i < cnt && i < 32; i++) {
+        wchar_t kMac[32], kName[32], kRssi[32], kCf[32];
+        swprintf(kMac,  32, L"dev%d_mac",  i);
+        swprintf(kName, 32, L"dev%d_name", i);
+        swprintf(kRssi, 32, L"dev%d_rssi", i);
+        swprintf(kCf,   32, L"dev%d_cf20", i);
+        wchar_t mac[64] = {0}, name[128] = {0};
+        GetPrivateProfileStringW(L"scan", kMac,  L"", mac,  64,  st->scanIni.c_str());
+        GetPrivateProfileStringW(L"scan", kName, L"", name, 128, st->scanIni.c_str());
+        int rssi = (int)GetPrivateProfileIntW(L"scan", kRssi, -100, st->scanIni.c_str());
+        int isCf = (int)GetPrivateProfileIntW(L"scan", kCf,   0,    st->scanIni.c_str());
+        if (!mac[0]) continue;
+        st->macs.push_back(mac);
+        wchar_t line[256];
+        swprintf(line, 256, L"%ls%ls  (%d dBm)  %ls",
+                 isCf ? L"[CF20 推荐] " : L"", mac, rssi, name[0] ? name : L"(未广播名称)");
+        SendMessageW(st->list, LB_ADDSTRING, 0, (LPARAM)line);
+    }
+}
+
+static LRESULT CALLBACK DpCf20PairProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_TIMER:
+        if (w == 771 && g_dpCfDlg) {
+            KillTimer(h, 771);
+            DpCf20ReloadScanList(g_dpCfDlg);
+            if (g_dpCfDlg->lblStatus) {
+                wchar_t msg[128];
+                swprintf(msg, 128, L"扫描完成：发现 %d 台 BLE 设备（按信号强度排序）", (int)g_dpCfDlg->macs.size());
+                SetWindowTextW(g_dpCfDlg->lblStatus, msg);
+            }
+            return 0;
+        }
+        break;
+    case WM_COMMAND: {
+        int id = LOWORD(w), code = HIWORD(w);
+        if (!g_dpCfDlg) break;
+        if (id == 3301) { // 扫描蓝牙
+            DeleteFileW(g_dpCfDlg->scanIni.c_str());
+            WritePrivateProfileStringW(L"debug", L"cmd", L"cf20_scan", g_dpIni.c_str());
+            if (g_dpCfDlg->lblStatus)
+                SetWindowTextW(g_dpCfDlg->lblStatus, L"正在从桌面模式获取周边 BLE 广播（请先启动桌面模式并按手柄按键唤醒）…");
+            SetTimer(h, 771, 900, NULL);
+            return 0;
+        }
+        if (id == 3302 && code == LBN_SELCHANGE) {
+            int sel = (int)SendMessageW(g_dpCfDlg->list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (int)g_dpCfDlg->macs.size()) {
+                SetWindowTextW(g_dpCfDlg->editMac, g_dpCfDlg->macs[sel].c_str());
+            }
+            return 0;
+        }
+        if (id == 3303 || (id == 3302 && code == LBN_DBLCLK)) { // 绑定目标 MAC
+            wchar_t mac[64] = {0};
+            GetWindowTextW(g_dpCfDlg->editMac, mac, 64);
+            WritePrivateProfileStringW(L"cf20", L"target_mac", mac, g_dpIni.c_str());
+            SetMsg(mac[0] ? Fmt(L"已绑定 3DoF 手柄 MAC：%ls（桌面模式将自动直连）", mac)
+                          : L"已清除 3DoF 手柄 MAC 绑定（恢复自动发现）");
+            g_dpCfDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == 3304) { // 清除绑定
+            SetWindowTextW(g_dpCfDlg->editMac, L"");
+            WritePrivateProfileStringW(L"cf20", L"target_mac", L"", g_dpIni.c_str());
+            if (g_dpCfDlg->lblStatus)
+                SetWindowTextW(g_dpCfDlg->lblStatus, L"已清除目标 MAC，恢复自动发现 CF20 广播。");
+            return 0;
+        }
+        if (id == IDCANCEL) {
+            g_dpCfDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpCfDlg) g_dpCfDlg->done = true;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void DpShowCf20PairDialog(HWND owner) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpCf20PairProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"HwVRDpCf20PairDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    RECT pr = {0}; GetWindowRect(owner, &pr);
+    const int W = 480, H = 370;
+    int x = pr.left + ((pr.right - pr.left) - W) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
+
+    DpCf20PairState st;
+    st.scanIni = DpCf20ScanIniPath();
+    g_dpCfDlg = &st;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRDpCf20PairDlg", L"3DoF 手柄 (CF20) 蓝牙配对",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) -> HWND {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+
+    mk(L"STATIC", L"Windows 蓝牙设置无法直接识别 CF20 时，可在此扫描 BLE 广播并绑定 MAC 直连：", SS_LEFT, 16, 12, W - 32, 32, 0);
+    st.list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                              WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                              16, 48, W - 32, 164, dlg, (HMENU)3302, NULL, NULL);
+    SendMessageW(st.list, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+
+    mk(L"STATIC", L"目标 MAC：", SS_LEFT, 16, 224, 72, 20, 0);
+    st.editMac = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                 90, 220, 210, 24, dlg, (HMENU)3305, NULL, NULL);
+    SendMessageW(st.editMac, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+    wchar_t curMac[64] = {0};
+    GetPrivateProfileStringW(L"cf20", L"target_mac", L"", curMac, 64, g_dpIni.c_str());
+    SetWindowTextW(st.editMac, curMac);
+    mk(L"BUTTON", L"清除绑定", BS_PUSHBUTTON, 308, 219, 76, 26, 3304);
+    mk(L"BUTTON", L"扫描蓝牙", BS_PUSHBUTTON, 390, 219, 74, 26, 3301);
+
+    st.lblStatus = mk(L"STATIC", L"提示：先启动桌面模式并按住手柄电源/Home 键唤醒，再点击「扫描蓝牙」。",
+                      SS_LEFT, 16, 254, W - 32, 32, 0);
+    SendMessageW(st.lblStatus, WM_SETFONT, (WPARAM)g_fontSub, TRUE);
+
+    int by = H - 72;
+    mk(L"BUTTON", L"绑定并连接", BS_DEFPUSHBUTTON, 266, by, 104, 28, 3303);
+    mk(L"BUTTON", L"关闭",       BS_PUSHBUTTON,    378, by, 86,  28, IDCANCEL);
+
+    // 打开时自动触发一次扫描
+    WritePrivateProfileStringW(L"debug", L"cmd", L"cf20_scan", g_dpIni.c_str());
+    SetTimer(dlg, 771, 800, NULL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpCfDlg = NULL;
 }

@@ -59,9 +59,68 @@ static bool Is6DofCamera(const std::wstring& name, const std::wstring& devPath) 
     std::wstring pl = ToLowerW(devPath);
     if (pl.find(L"vid_12d1") != std::wstring::npos && pl.find(L"pid_3a09") != std::wstring::npos)
         return true;
-    if (nl.find(L"6dof") != std::wstring::npos || nl.find(L"par-cg012") != std::wstring::npos)
+    if (nl.find(L"6dof") != std::wstring::npos || nl.find(L"par-cg012") != std::wstring::npos ||
+        nl.find(L"huawei vr") != std::wstring::npos || nl.find(L"vr glass") != std::wstring::npos)
         return true;
     return false;
+}
+
+static void FreeMediaType(AM_MEDIA_TYPE& mt);
+static void DeleteMediaType(AM_MEDIA_TYPE* pmt);
+
+// 兜底探测：华为 6DoF 套件 UVC 具有独特的 640x481 能力（第 480 行为曝光元数据）
+// 即使其他电脑上设备名变成通用 "USB Video Device" 或 PID/路径异常，也能精准识别
+static bool FilterHas640x481Cap(IBaseFilter* filter) {
+    if (!filter) return false;
+    IEnumPins* enumPins = NULL;
+    if (FAILED(filter->EnumPins(&enumPins)) || !enumPins) return false;
+    bool found = false;
+    IPin* pin = NULL;
+    while (!found && enumPins->Next(1, &pin, NULL) == S_OK) {
+        PIN_DIRECTION dir = PINDIR_INPUT;
+        if (SUCCEEDED(pin->QueryDirection(&dir)) && dir == PINDIR_OUTPUT) {
+            IAMStreamConfig* cfg = NULL;
+            if (SUCCEEDED(pin->QueryInterface(IID_IAMStreamConfig, (void**)&cfg)) && cfg) {
+                int count = 0, sz = 0;
+                if (SUCCEEDED(cfg->GetNumberOfCapabilities(&count, &sz)) && sz == (int)sizeof(VIDEO_STREAM_CONFIG_CAPS)) {
+                    for (int i = 0; i < count; i++) {
+                        AM_MEDIA_TYPE* pmt = NULL;
+                        VIDEO_STREAM_CONFIG_CAPS scc;
+                        if (SUCCEEDED(cfg->GetStreamCaps(i, &pmt, (BYTE*)&scc)) && pmt) {
+                            if (pmt->formattype == FORMAT_VideoInfo && pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
+                                VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)pmt->pbFormat;
+                                if (vih->bmiHeader.biWidth == 640 && abs(vih->bmiHeader.biHeight) == 481)
+                                    found = true;
+                            }
+                            DeleteMediaType(pmt);
+                            if (found) break;
+                        }
+                    }
+                }
+                cfg->Release();
+            }
+        }
+        pin->Release();
+    }
+    enumPins->Release();
+    return found;
+}
+
+static std::string FormatDShowError(const char* stage, HRESULT hr) {
+    unsigned long code = (unsigned long)hr;
+    char buf[256];
+    if (hr == E_ACCESSDENIED) {
+        sprintf(buf, "相机隐私权限被拒绝（请在 Windows 设置中允许桌面应用访问相机，hr=0x%08lX）", code);
+    } else if (code == 0x8007001Fu || code == 0x800700AAu || code == 0x80040275u) {
+        sprintf(buf, "摄像头被其他程序占用（请关闭官方助手/SteamVR/相机应用，hr=0x%08lX）", code);
+    } else if (code == 0x800705AAu) {
+        sprintf(buf, "系统/USB 资源不足（UVC 带宽或驱动缓冲耗尽，请换 USB 口或重启头显/电脑，hr=0x%08lX）", code);
+    } else if (hr == REGDB_E_CLASSNOTREG) {
+        sprintf(buf, "系统缺少 DirectShow 组件（qedit.dll 未注册，hr=0x%08lX）", code);
+    } else {
+        sprintf(buf, "%s 失败 hr=0x%08lX", stage, code);
+    }
+    return buf;
 }
 
 static void FreeMediaType(AM_MEDIA_TYPE& mt) {
@@ -111,14 +170,25 @@ void DmCam::LoadDefaultCalib() {
     calib.dist[1][0] =  0.2327232406f; calib.dist[1][1] = -0.1792714002f;
     calib.dist[1][2] =  0.06304298189f; calib.dist[1][3] = -0.009925827088f;
 
-    // 官方半角立体校正旋转（yaw, pitch, roll，度）
+    // 官方半角立体校正旋转（yaw, pitch, roll，度；useBouguet=0 时使用）
     calib.rectYpr[0][0] =  22.59f; calib.rectYpr[0][1] = -2.30f; calib.rectYpr[0][2] =  10.81f;
     calib.rectYpr[1][0] = -22.61f; calib.rectYpr[1][1] = -2.05f; calib.rectYpr[1][2] = -10.86f;
 
-    calib.comYpr[0] = 0.0f; calib.comYpr[1] = 0.0f; calib.comYpr[2] = 0.0f;
+    // 华为官方 Camera1.extrinsicTcm (vrglass-handler-default.xml)
+    calib.tcmQ[0] = -0.002175464485f; calib.tcmQ[1] = 0.38407136f;
+    calib.tcmQ[2] =  0.1877773233f;   calib.tcmQ[3] = -0.9040044992f;
+    calib.tcmT[0] = -0.1141072638f;   calib.tcmT[1] = 0.01941963849f; calib.tcmT[2] = -0.044824695f;
+    ComputeStereoRectify(calib.tcmQ, calib.tcmT, calib.rectMat[0], calib.rectMat[1]);
+    calib.useBouguet = 1;
+    calib.atwOn      = 1;
+    calib.atwCapMs   = 42.0f;
+    calib.atwPredMs  = 14.0f;
+    calib.gamma      = 1.5f;
+
+    calib.comYpr[0] = 0.0f; calib.comYpr[1] = 8.4f; calib.comYpr[2] = 0.0f;
     calib.realBaseMm = 124.1f;
-    calib.syncDistMm = 2000.0f;
-    calib.ipdMm      = 63.0f;
+    calib.syncDistMm = 1300.0f;
+    calib.ipdMm      = 0.0f;
     calib.zoom       = 1.0f;
     calib.swapEyes   = 0;
     calib.mirrorX    = 0;
@@ -147,16 +217,81 @@ void DmCam::TryLoadCamPatchIni() {
         calib.comYpr[2]     = ReadPatchFloat(ini, L"cam_com_roll", calib.comYpr[2]);
         calib.realBaseMm    = ReadPatchFloat(ini, L"cam_real_base_mm", calib.realBaseMm);
         calib.syncDistMm    = ReadPatchFloat(ini, L"cam_sync_dist_mm", calib.syncDistMm);
+        calib.useBouguet    = (ReadPatchFloat(ini, L"cam_bouguet", (float)calib.useBouguet) > 0.5f) ? 1 : 0;
+        calib.atwOn         = (ReadPatchFloat(ini, L"cam_atw",     (float)calib.atwOn) > 0.5f) ? 1 : 0;
+        calib.atwCapMs      = ReadPatchFloat(ini, L"cam_atw_cap_ms",  calib.atwCapMs);
+        calib.atwPredMs     = ReadPatchFloat(ini, L"cam_atw_pred_ms", calib.atwPredMs);
+        calib.gamma         = ReadPatchFloat(ini, L"cam_gamma",       calib.gamma);
         float ipd = ReadPatchFloat(ini, L"cam_ipd_mm", 0.0f);
         if (ipd > 40.0f && ipd < 85.0f) calib.ipdMm = ipd;
         calib.swapEyes = (ReadPatchFloat(ini, L"cam_swap", 0.0f) > 0.5f) ? 1 : 0;
-        DmLog("透视：已加载校准文件 %ls（r0=%.2f/%.2f/%.2f r1=%.2f/%.2f/%.2f base=%.1fmm z0=%.0fmm）",
-              candidates[i].c_str(),
-              calib.rectYpr[0][0], calib.rectYpr[0][1], calib.rectYpr[0][2],
-              calib.rectYpr[1][0], calib.rectYpr[1][1], calib.rectYpr[1][2],
-              calib.realBaseMm, calib.syncDistMm);
+        DmLog("透视：已加载校准文件 %ls（bouguet=%d base=%.1fmm z0=%.0fmm cap=%.1fms pred=%.1fms gamma=%.2f）",
+              candidates[i].c_str(), calib.useBouguet, calib.realBaseMm, calib.syncDistMm,
+              calib.atwCapMs, calib.atwPredMs, calib.gamma);
         break;
     }
+}
+
+static void RodriguesV2M(const double v[3], float R[3][3]) {
+    double th = sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) R[a][b] = (a == b) ? 1.0f : 0.0f;
+    if (th < 1e-12) return;
+    double ux = v[0] / th, uy = v[1] / th, uz = v[2] / th;
+    double c = cos(th), s = sin(th), t = 1.0 - c;
+    R[0][0] = (float)(c + ux*ux*t);     R[0][1] = (float)(ux*uy*t - uz*s); R[0][2] = (float)(ux*uz*t + uy*s);
+    R[1][0] = (float)(uy*ux*t + uz*s);  R[1][1] = (float)(c + uy*uy*t);    R[1][2] = (float)(uy*uz*t - ux*s);
+    R[2][0] = (float)(uz*ux*t - uy*s);  R[2][1] = (float)(uz*uy*t + ux*s); R[2][2] = (float)(c + uz*uz*t);
+}
+
+static void TransposeMat3(const float A[3][3], float T[3][3]) {
+    for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) T[a][b] = A[b][a];
+}
+
+void DmCam::ComputeStereoRectify(const float tcmQ[4], const float tcmT[3],
+                                 float outR0[3][3], float outR1[3][3]) {
+    double qx = tcmQ[0], qy = tcmQ[1], qz = tcmQ[2], qw = tcmQ[3];
+    double qn = sqrt(qx*qx + qy*qy + qz*qz + qw*qw);
+    if (qn < 1e-12) qn = 1.0;
+    qx /= qn; qy /= qn; qz /= qn; qw /= qn;
+    double R[3][3] = {
+        { 1.0 - 2.0*(qy*qy + qz*qz), 2.0*(qx*qy - qz*qw),       2.0*(qx*qz + qy*qw) },
+        { 2.0*(qx*qy + qz*qw),       1.0 - 2.0*(qx*qx + qz*qz), 2.0*(qy*qz - qx*qw) },
+        { 2.0*(qx*qz - qy*qw),       2.0*(qy*qz + qx*qw),       1.0 - 2.0*(qx*qx + qy*qy) }
+    };
+    double c = ((R[0][0] + R[1][1] + R[2][2]) - 1.0) * 0.5;
+    if (c > 1.0) c = 1.0; else if (c < -1.0) c = -1.0;
+    double th = acos(c);
+    double omHalf[3] = { 0, 0, 0 };
+    if (th > 1e-12 && sin(th) > 1e-8) {
+        double k = -0.5 * th / (2.0 * sin(th));
+        omHalf[0] = (R[2][1] - R[1][2]) * k;
+        omHalf[1] = (R[0][2] - R[2][0]) * k;
+        omHalf[2] = (R[1][0] - R[0][1]) * k;
+    }
+    float rr[3][3], rrT[3][3];
+    RodriguesV2M(omHalf, rr);
+    TransposeMat3(rr, rrT);
+
+    double tx = rr[0][0]*tcmT[0] + rr[0][1]*tcmT[1] + rr[0][2]*tcmT[2];
+    double ty = rr[1][0]*tcmT[0] + rr[1][1]*tcmT[1] + rr[1][2]*tcmT[2];
+    double tz = rr[2][0]*tcmT[0] + rr[2][1]*tcmT[1] + rr[2][2]*tcmT[2];
+    double nt = sqrt(tx*tx + ty*ty + tz*tz);
+    double u0 = (tx >= 0.0) ? 1.0 : -1.0;
+    double ww[3] = { 0.0, tz * u0, -ty * u0 };
+    double nw = sqrt(ww[0]*ww[0] + ww[1]*ww[1] + ww[2]*ww[2]);
+    float rEpi[3][3] = { {1,0,0}, {0,1,0}, {0,0,1} };
+    if (nt > 1e-12 && nw > 1e-12) {
+        double r = fabs(tx) / nt;
+        if (r > 1.0) r = 1.0;
+        double ang = acos(r);
+        double wwScaled[3] = { ww[0]*ang/nw, ww[1]*ang/nw, ww[2]*ang/nw };
+        RodriguesV2M(wwScaled, rEpi);
+    }
+    float R0cv[3][3], R1cv[3][3];
+    MatMul3(rEpi, rrT, R0cv);
+    MatMul3(rEpi, rr,  R1cv);
+    TransposeMat3(R0cv, outR0);   // rect -> cam0
+    TransposeMat3(R1cv, outR1);   // rect -> cam1
 }
 
 void DmCam::MakeYPRMat(float yawDeg, float pitchDeg, float rollDeg, float M[3][3]) {
@@ -178,7 +313,8 @@ void DmCam::MatMul3(const float A[3][3], const float B[3][3], float O[3][3]) {
 
 // ---------------------------------------------------------------- 启动/停止
 bool DmCam::Start() {
-    if (started) return true;
+    if (started && !externalMode) return true;
+    if (started && externalMode) Stop();
     TryLoadCamPatchIni();
     if (!stageBuf_) stageBuf_ = (uint8_t*)malloc((size_t)kTexW * kTexH);
     if (!stageBuf_) { lastErr = "分配双目帧缓冲失败"; return false; }
@@ -199,6 +335,9 @@ bool DmCam::Start() {
     fpsCount_ = 0;
     ready = false;
     connected = false;
+    extFrames_ = 0;
+    extLoggedFirst_ = false;
+    rcFitMs_ = 0.0; rcLastMs_ = 0.0; rcPeriod_ = 66.6667; rcSeen_ = 0;
     lastErr.clear();
     LeaveCriticalSection(&cs_);
 
@@ -207,6 +346,7 @@ bool DmCam::Start() {
     if (!stopEvt_) { lastErr = "CreateEvent 失败"; return false; }
 
     started = true;
+    externalMode = false;
     thread_ = CreateThread(NULL, 0, ThreadEntry, this, 0, NULL);
     if (!thread_) {
         CloseHandle(stopEvt_); stopEvt_ = NULL;
@@ -218,8 +358,60 @@ bool DmCam::Start() {
     return true;
 }
 
+bool DmCam::StartExternal() {
+    if (started && externalMode) return true;
+    if (started && !externalMode) Stop();
+
+    TryLoadCamPatchIni();
+    if (!stageBuf_) stageBuf_ = (uint8_t*)malloc((size_t)kTexW * kTexH);
+    if (!stageBuf_) { lastErr = "分配双目帧缓冲失败"; return false; }
+
+    EnterCriticalSection(&cs_);
+    stageSeq_ = 0;
+    uploadSeq_ = 0;
+    stageQpc_ = 0;
+    uploadQpc_ = 0;
+    smMean_ = 0.0;
+    agcFrozen_ = false;
+    agcGain = 1.6f;
+    rawMean = 0.0f;
+    brightFrames = 0;
+    irSkipped = 0;
+    camFps = 0.0;
+    fpsT0_ = 0;
+    fpsCount_ = 0;
+    ready = false;
+    connected = true;
+    extFrames_ = 0;
+    extLoggedFirst_ = false;
+    rcFitMs_ = 0.0; rcLastMs_ = 0.0; rcPeriod_ = 66.6667; rcSeen_ = 0;
+    lastErr.clear();
+    devName = L"VR6DOF BufferCB Tap";
+    LeaveCriticalSection(&cs_);
+
+    InterlockedExchange(&stopping_, 0);
+    externalMode = true;
+    started = true;
+    DmLog("透视：已启动外部帧注入模式（共享 VR6DOF.dll 双目视频流）");
+    return true;
+}
+
+void DmCam::PushExternalFrame(const uint8_t* data, long len) {
+    if (!started || !externalMode) return;
+    if (InterlockedCompareExchange(&stopping_, 0, 0)) return;
+    if (!data || len <= 0) return;
+    uint64_t n = (uint64_t)InterlockedIncrement64((volatile LONG64*)&extFrames_);
+    if (n == 1 && !extLoggedFirst_) {
+        extLoggedFirst_ = true;
+        DmLog("透视：外部帧注入首包到达（len=%ld）", len);
+    }
+    OnRawBuffer(data, len);
+}
+
 void DmCam::Stop() {
     if (!started && !thread_) return;
+    bool wasExternal = externalMode;
+    uint64_t extCount = extFrames_;
     InterlockedExchange(&stopping_, 1);
     if (stopEvt_) SetEvent(stopEvt_);
     if (thread_) {
@@ -229,9 +421,17 @@ void DmCam::Stop() {
     }
     if (stopEvt_) { CloseHandle(stopEvt_); stopEvt_ = NULL; }
     started = false;
+    externalMode = false;
     connected = false;
     ready = false;
-    DmLog("透视：摄像头采集已停止（已释放 UVC 设备）");
+    extFrames_ = 0;
+    extLoggedFirst_ = false;
+    if (wasExternal) {
+        DmLog("透视：已停止外部帧注入模式（累计收到原始帧=%llu，有效透视帧=%u）",
+              (unsigned long long)extCount, (unsigned)brightFrames);
+    } else {
+        DmLog("透视：摄像头采集已停止（已释放 UVC 设备）");
+    }
 }
 
 // ---------------------------------------------------------------- DirectShow 采集线程
@@ -257,6 +457,8 @@ void DmCam::ThreadMain() {
         IMediaFilter* mediaFilter = NULL;
         DmGrabberCB* cb = NULL;
         std::wstring foundName;
+        std::wstring allNames;
+        static bool loggedDevList = false;
 
         auto Cleanup = [&]() {
             if (mediaCtrl) { mediaCtrl->Stop(); mediaCtrl->Release(); mediaCtrl = NULL; }
@@ -303,6 +505,7 @@ void DmCam::ThreadMain() {
                     dp = vPath.bstrVal;
                 VariantClear(&vName); VariantClear(&vPath);
                 bag->Release();
+                if (!loggedDevList) { allNames += nm + L" | " + dp + L"; "; }
                 if (Is6DofCamera(nm, dp)) {
                     if (SUCCEEDED(mon->BindToObject(NULL, NULL, IID_IBaseFilter, (void**)&srcFilter)) && srcFilter) {
                         foundName = nm;
@@ -314,10 +517,41 @@ void DmCam::ThreadMain() {
             mon->Release();
         }
 
+        // 第二遍兜底：若按 VID/PID 与名称未匹配（例如其他电脑显示为通用 USB Video Device），按 640x481 能力指纹识别
+        if (!srcFilter && SUCCEEDED(enumMon->Reset())) {
+            while (enumMon->Next(1, &mon, NULL) == S_OK) {
+                std::wstring nm;
+                IPropertyBag* bag = NULL;
+                if (SUCCEEDED(mon->BindToStorage(NULL, NULL, IID_IPropertyBag, (void**)&bag)) && bag) {
+                    VARIANT vName; VariantInit(&vName);
+                    if (SUCCEEDED(bag->Read(L"FriendlyName", &vName, NULL)) && vName.vt == VT_BSTR && vName.bstrVal)
+                        nm = vName.bstrVal;
+                    VariantClear(&vName);
+                    bag->Release();
+                }
+                IBaseFilter* cand = NULL;
+                if (SUCCEEDED(mon->BindToObject(NULL, NULL, IID_IBaseFilter, (void**)&cand)) && cand) {
+                    if (FilterHas640x481Cap(cand)) {
+                        srcFilter = cand;
+                        foundName = nm.empty() ? L"6DoF UVC (640x481)" : nm;
+                        DmLog("透视：通过 640x481 能力指纹匹配到摄像头 %ls", foundName.c_str());
+                        mon->Release();
+                        break;
+                    }
+                    cand->Release();
+                }
+                mon->Release();
+            }
+        }
+
         if (!srcFilter) {
             lastErr = "未检测到 6DoF 双目摄像头（Par-CG012）";
+            if (!loggedDevList) {
+                loggedDevList = true;
+                DmLog("透视：当前系统视频设备：%ls", allNames.empty() ? L"(无)" : allNames.c_str());
+            }
             static int warnOnce = 0;
-            if ((warnOnce++ % 5) == 0) DmLog("透视：%s", lastErr.c_str());
+            if ((warnOnce++) == 0) DmLog("透视：%s", lastErr.c_str());
             Cleanup();
             if (WaitForSingleObject(stopEvt_, 2000) == WAIT_OBJECT_0) break;
             continue;
@@ -376,9 +610,12 @@ void DmCam::ThreadMain() {
             }
         }
 
-        if (SUCCEEDED(hr))
+        const char* failStage = "FilterGraph";
+        if (SUCCEEDED(hr)) {
+            failStage = "SampleGrabber";
             hr = CoCreateInstance(kCLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER,
                                   IID_IBaseFilter, (void**)&grabberFilter);
+        }
         if (SUCCEEDED(hr)) hr = graph->AddFilter(grabberFilter, L"SampleGrabber");
         if (SUCCEEDED(hr)) hr = grabberFilter->QueryInterface(IID_ISampleGrabber, (void**)&grabber);
         if (SUCCEEDED(hr)) {
@@ -392,26 +629,32 @@ void DmCam::ThreadMain() {
             grabber->SetCallback(cb, 1);
         }
 
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
+            failStage = "NullRenderer";
             hr = CoCreateInstance(kCLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER,
                                   IID_IBaseFilter, (void**)&nullFilter);
+        }
         if (SUCCEEDED(hr)) hr = graph->AddFilter(nullFilter, L"NullRenderer");
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr)) {
+            failStage = "RenderStream";
             hr = capBuilder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video,
                                           srcFilter, grabberFilter, nullFilter);
+        }
         if (SUCCEEDED(hr)) {
             // 取消参考时钟同步：帧到达即回调，最低延迟
             if (SUCCEEDED(graph->QueryInterface(IID_IMediaFilter, (void**)&mediaFilter)) && mediaFilter)
                 mediaFilter->SetSyncSource(NULL);
+            failStage = "MediaControl";
             hr = graph->QueryInterface(IID_IMediaControl, (void**)&mediaCtrl);
         }
-        if (SUCCEEDED(hr)) hr = mediaCtrl->Run();
+        if (SUCCEEDED(hr)) {
+            failStage = "MediaControl::Run";
+            hr = mediaCtrl->Run();
+        }
 
         if (FAILED(hr)) {
-            char eb[128];
-            sprintf(eb, "DirectShow 启动失败 hr=0x%08lX", (unsigned long)hr);
-            lastErr = eb;
-            DmLog("透视：%s（设备=%ls）", eb, foundName.c_str());
+            lastErr = FormatDShowError(failStage, hr);
+            DmLog("透视：%s（设备=%ls）", lastErr.c_str(), foundName.c_str());
             Cleanup();
             if (WaitForSingleObject(stopEvt_, 2000) == WAIT_OBJECT_0) break;
             continue;
@@ -451,17 +694,23 @@ void DmCam::ThreadMain() {
 void DmCam::OnRawBuffer(const uint8_t* data, long len) {
     if (InterlockedCompareExchange(&stopping_, 0, 0)) return;
     const long kMinBytes = (long)(kTexW * kTexH);          // 614,400
-    if (!data || len < kMinBytes) return;
+    if (!data || len < kMinBytes) {
+        static long sLoggedBadLen = 0;
+        if (len != sLoggedBadLen) {
+            sLoggedBadLen = len;
+            DmLog("透视：收到异常帧大小 len=%ld（期望 >= %ld，可能是驱动协商了非 640x481 YUY2 格式）", len, kMinBytes);
+        }
+        return;
+    }
 
     // 1) 行 480 元数据过滤 IR 追踪短曝光帧（~121us），保留正常环境透视帧（~21175us）
     uint16_t expUs = 0;
+    bool irCandidate = false;
     if (len >= kMinBytes + 24) {
         const uint8_t* row480 = data + kMinBytes;
         expUs = (uint16_t)(row480[22] | ((uint16_t)row480[23] << 8));
-        if (expUs > 0 && expUs <= 500) {
-            irSkipped++;
-            return;
-        }
+        // 仅凭曝光判 IR 帧会在强光环境误杀正常帧（自动曝光变短），改为"曝光短 且 画面近乎全黑"才丢
+        irCandidate = (expUs > 0 && expUs <= 500);
     }
 
     // 2) 快速稀疏采样中心区平均亮度（<2us）
@@ -475,6 +724,10 @@ void DmCam::OnRawBuffer(const uint8_t* data, long len) {
         }
     }
     float mean = cnt ? ((float)sum / (float)cnt) : 0.0f;
+    if (irCandidate && mean < 12.0f) {
+        irSkipped++;
+        return;
+    }
     // 无元数据时的兜底暗帧过滤
     if (expUs == 0 && mean < 4.5f && brightFrames > 10) {
         irSkipped++;
@@ -493,7 +746,8 @@ void DmCam::OnRawBuffer(const uint8_t* data, long len) {
         if (!agcFrozen_) {
             smMean_ = smMean_ * 0.94 + mean * 0.06;
             const double m = (smMean_ < 4.0) ? 4.0 : smMean_;
-            float desired = (float)(102.0 / m);
+            // Gamma 1.5 非线性提亮后，目标线性亮度 ~74/255 (=0.29 -> 0.44 约 112/255)
+            float desired = (float)(74.0 / m);
             if (desired < 0.65f) desired = 0.65f;
             if (desired > 2.80f) desired = 2.80f;
             agcGain += (desired - agcGain) * 0.08f;
@@ -503,11 +757,32 @@ void DmCam::OnRawBuffer(const uint8_t* data, long len) {
     }
     rawMean = mean;
 
+    // 3b) RouteClock 帧到达周期拟合：硬件 15fps 严格等间隔（~66.67ms），消除 USB/DirectShow 调度抖动
+    uint64_t nomQpc = (uint64_t)qpcNow.QuadPart;
+    if (qpf_ > 0) {
+        double ms = 1000.0 * (double)nomQpc / (double)qpf_;
+        if (rcSeen_ == 0 || fabs(ms - rcFitMs_) > 500.0) {
+            rcFitMs_ = ms; rcLastMs_ = ms; rcSeen_ = 1;
+        } else {
+            double dt = ms - rcLastMs_;
+            int periods = (int)floor((ms - rcFitMs_) / rcPeriod_ + 0.5);
+            if (periods >= 1 && periods <= 4 && (double)periods * rcPeriod_ < 300.0) {
+                double d = (ms - rcFitMs_) / (double)periods;
+                if (d > 40.0 && d < 120.0) rcPeriod_ = rcPeriod_ * 0.9 + d * 0.1;
+            }
+            rcFitMs_ += rcPeriod_ * (double)periods;
+            double jit = ms - rcFitMs_;
+            rcFitMs_ += jit * 0.06;
+            if (dt > 1.0) rcLastMs_ = ms;
+        }
+        nomQpc = (uint64_t)(rcFitMs_ * (double)qpf_ / 1000.0);
+    }
+
     // 4) 写入双目灰度暂存区
     EnterCriticalSection(&cs_);
     if (stageBuf_) {
         memcpy(stageBuf_, data, (size_t)kTexW * kTexH);
-        stageQpc_ = (uint64_t)qpcNow.QuadPart;
+        stageQpc_ = nomQpc;
         stageSeq_++;
     }
     LeaveCriticalSection(&cs_);
@@ -581,6 +856,21 @@ void DmCam::ReleaseGpu() {
     if (tex) { tex->Release(); tex = NULL; }
     uploadSeq_ = 0;
     ready = false;
+}
+
+bool DmCam::CopyLatestStereoGray(uint8_t* out1280x480, uint32_t* inOutSeq, uint64_t* outQpc) const {
+    if (!out1280x480 || !started) return false;
+    bool copied = false;
+    CRITICAL_SECTION* pcs = const_cast<CRITICAL_SECTION*>(&cs_);
+    EnterCriticalSection(pcs);
+    if (stageBuf_ && stageSeq_ > 0 && (!inOutSeq || stageSeq_ != *inOutSeq)) {
+        memcpy(out1280x480, stageBuf_, (size_t)kTexW * kTexH);
+        if (inOutSeq) *inOutSeq = stageSeq_;
+        if (outQpc)   *outQpc   = stageQpc_;
+        copied = true;
+    }
+    LeaveCriticalSection(pcs);
+    return copied;
 }
 
 // ---------------------------------------------------------------- 头姿历史 & 3DoF ATW
@@ -661,25 +951,59 @@ void DmCam::ComputeAtwMatrix(const M4& rotNowEye, bool headValid, float outAtwCa
     // 默认单位阵
     memset(outAtwCam, 0, sizeof(float) * 9);
     outAtwCam[0][0] = outAtwCam[1][1] = outAtwCam[2][2] = 1.0f;
-    if (!headValid || uploadQpc_ == 0 || qpf_ <= 0) return;
+    if (!calib.atwOn || !headValid || uploadQpc_ == 0 || qpf_ <= 0) return;
 
-    // 曝光时刻 ≈ 帧到达时刻 - 29.8ms（华为官方标定 delayCam2IMU = -0.0298s）
-    const uint64_t delayTicks = (uint64_t)((double)qpf_ * 0.0298);
-    const uint64_t tCap = (uploadQpc_ > delayTicks) ? (uploadQpc_ - delayTicks) : 0;
+    // 曝光时刻 ≈ 拟合帧到达时刻 - atwCapMs（含官方 29.8ms delayCam2IMU 与 DirectShow/USB 缓冲）
+    double capTicksF = (double)qpf_ * (double)calib.atwCapMs * 0.001;
+    uint64_t tCap = ((double)uploadQpc_ > capTicksF) ? (uint64_t)((double)uploadQpc_ - capTicksF) : 0;
     Quat qCap;
     if (!PoseAtQpc(tCap, &qCap)) return;
 
-    // R_rel (行向量约定) = rotNowEye * R_cap^T，将当前眼射线转到采集时刻的头显坐标系
+    // 前向预测到面板扫描中点（+atwPredMs）：仅在明显转头（poseRate_ > 3.0°/s）时启用，
+    // 静止时关闭外推，防止放大 IMU 微小噪声导致透视画面颤动。
+    M4 rotShow = rotNowEye;
+    if (fabsf(calib.atwPredMs) > 0.5f && poseRate_ > 3.0f) {
+        LARGE_INTEGER qNow{}; QueryPerformanceCounter(&qNow);
+        const uint64_t winTicks = (uint64_t)((double)qpf_ * 0.018);
+        uint64_t tOld = ((uint64_t)qNow.QuadPart > winTicks) ? ((uint64_t)qNow.QuadPart - winTicks) : 0;
+        Quat qA, qB;
+        if (PoseAtQpc((uint64_t)qNow.QuadPart, &qA) && PoseAtQpc(tOld, &qB)) {
+            Quat qBInv(qB.w, -qB.x, -qB.y, -qB.z);
+            Quat dq = QNorm(QMul(qBInv, qA));   // qB * dq == qA
+            float w = fabsf(dq.w); if (w > 1.0f) w = 1.0f;
+            float deg = 2.0f * acosf(w) * (180.0f / kCamPi);
+            if (deg > 0.08f && deg < 15.0f) {
+                float predRatio = calib.atwPredMs / 18.0f;
+                if (predRatio > 1.5f) predRatio = 1.5f;
+                float predDeg = deg * predRatio;
+                if (predDeg > 6.0f) predRatio *= (6.0f / predDeg);
+                Quat qShow = QNorm(QMul(qA, QSlerp(Quat(), dq, predRatio)));
+                M4 pMat = Mul(M4FromQuat(qShow), Transpose(M4FromQuat(qA)));
+                rotShow = Mul(pMat, rotNowEye);     // (qShow * qA^T) * qA == qShow
+            }
+        }
+    }
+
+    // R_rel (行向量约定) = rotShow * R_cap^T，将目标显示射线转到采集时刻的头显坐标系
     M4 rCap = M4FromQuat(qCap);
     M4 rCapT = Transpose(rCap);
-    M4 rRel = Mul(rotNowEye, rCapT);
+    M4 rRel = Mul(rotShow, rCapT);
 
-    // 限幅：如果刚做过姿态归零导致跳变超过 25°，压到安全角度避免画面扯飞
+    // 静止微抖死区 + 跳变限幅：
+    // 静止时微小角度差直接归零（单位阵），0.10°~0.35° 区间平滑过渡，彻底消除透视静止颤动
     Quat qRel = QuatFromM4(rRel);
     float w = fabsf(qRel.w);
     if (w > 1.0f) w = 1.0f;
     float angDeg = 2.0f * acosf(w) * (180.0f / kCamPi);
-    if (angDeg > 25.0f) {
+    if (angDeg < 0.10f && poseRate_ < 2.5f) {
+        return;
+    } else if (angDeg < 0.35f && poseRate_ < 3.0f) {
+        float t = (angDeg - 0.10f) / 0.25f;
+        if (t < 0.0f) t = 0.0f;
+        t = t * t * (3.0f - 2.0f * t);
+        qRel = QSlerp(Quat(), qRel, t);
+        rRel = M4FromQuat(qRel);
+    } else if (angDeg > 25.0f) {
         if (angDeg > 45.0f) return;     // 大概率发生了姿态重置，本帧先不补偿
         qRel = QSlerp(Quat(), qRel, 25.0f / angDeg);
         rRel = M4FromQuat(qRel);

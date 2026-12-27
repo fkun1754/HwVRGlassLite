@@ -1,12 +1,13 @@
 # 编译 HwVRGlassLite（MinGW-w64，静态链接）
 $ErrorActionPreference = 'Stop'
-$gpp = 'C:\mingw64\bin\g++.exe'
-$windres = 'C:\mingw64\bin\windres.exe'
-if (-not (Test-Path $gpp)) { throw "找不到编译器: $gpp" }
+$gpp = if (Test-Path 'C:\mingw64\bin\g++.exe') { 'C:\mingw64\bin\g++.exe' } else { (Get-Command g++ -ErrorAction SilentlyContinue).Source }
+$windres = if (Test-Path 'C:\mingw64\bin\windres.exe') { 'C:\mingw64\bin\windres.exe' } else { (Get-Command windres -ErrorAction SilentlyContinue).Source }
+if (-not $gpp -or -not (Test-Path $gpp)) { throw "找不到 g++ 编译器（请安装 MinGW-w64 并加入 PATH）" }
+if (-not $windres -or -not (Test-Path $windres)) { throw "找不到 windres 工具（请安装 MinGW-w64 并加入 PATH）" }
 
 & $windres app.rc -O coff -o app_res.o
-& $gpp -O2 -s -static -municode -mwindows -o HwVRGlassLite.exe main.cpp app_res.o `
-    -I. -lsetupapi -lshell32 -lole32 -lcomctl32 -ladvapi32 `
+& $gpp -O2 -static -municode -mwindows -o HwVRGlassLite.exe main.cpp app_res.o `
+    -I. -lsetupapi -lshell32 -lole32 -lcomctl32 -ladvapi32 -ld3d11 -lwindowscodecs -luuid `
     -static-libgcc -static-libstdc++
 if ($LASTEXITCODE -ne 0) { throw "编译失败 exit=$LASTEXITCODE" }
 Write-Host ("编译完成: HwVRGlassLite.exe  " + (Get-Item HwVRGlassLite.exe).Length + " 字节")

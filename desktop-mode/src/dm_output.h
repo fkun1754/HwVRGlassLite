@@ -20,9 +20,11 @@ struct DmOutput {
     bool exclusive = false;      // 是否已进入独占全屏
 
     bool Create(ID3D11Device* dev, int monitorIndex, std::string* err, bool wantExclusive = true);
+    bool SyncPosition(ID3D11Device* dev = NULL);         // 显示器排布变更时自动跟随眼镜屏新坐标，避免错位/黑屏
     void Present(ID3D11DeviceContext* ctx, ID3D11Texture2D* src, bool vsync = true);
     void Destroy();
     bool IsValid() const { return hwnd && swap && backTex; }
 };
 
 extern const wchar_t* kDmOutputClass;
+extern volatile LONG g_dmDisplayChanged;

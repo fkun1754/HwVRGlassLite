@@ -128,6 +128,7 @@ void DmCapture::Stop() {
     curHandle = NULL;
     curVisible = false;
     started = false;
+    needRestart = false;
     w = h = 0;
     texFmt = DXGI_FORMAT_UNKNOWN;
 }
@@ -172,59 +173,61 @@ bool DmCapture::Start(ID3D11Device* d, ID3D11DeviceContext* c, int monitorIndex,
     dxdev->GetAdapter(&ad);
     dxdev->Release();
     if (!ad) { if (err) *err = "取 IDXGIAdapter 失败"; return false; }
+    DXGI_ADAPTER_DESC devAdDesc{};
+    ad->GetDesc(&devAdDesc);
+    ad->Release();
+
+    // 关键：每次采集都新建 IDXGIFactory1，避免复用进程启动时的旧工厂导致
+    // 动态新建/热插拔的虚拟显示器（如 \\.\DISPLAY41）无法在 DXGI 中枚举到。
+    IDXGIFactory1* fac = NULL;
+    HRESULT hrFac = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&fac);
+    if (FAILED(hrFac) || !fac) {
+        if (err) *err = "CreateDXGIFactory1 失败";
+        return false;
+    }
 
     IDXGIOutput* target = NULL;
-    for (UINT i = 0; ; i++) {
-        IDXGIOutput* o = NULL;
-        if (ad->EnumOutputs(i, &o) == DXGI_ERROR_NOT_FOUND) break;
-        DXGI_OUTPUT_DESC od; o->GetDesc(&od);
-        if (!_wcsicmp(od.DeviceName, m.device.c_str())) { target = o; break; }
-        o->Release();
+    IDXGIAdapter1* foundAd = NULL;
+    bool sameAdapter = false;
+    for (UINT ai = 0; !target; ai++) {
+        IDXGIAdapter1* a1 = NULL;
+        if (fac->EnumAdapters1(ai, &a1) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0; ; oi++) {
+            IDXGIOutput* o = NULL;
+            if (a1->EnumOutputs(oi, &o) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od; o->GetDesc(&od);
+            if (!_wcsicmp(od.DeviceName, m.device.c_str())) {
+                DXGI_ADAPTER_DESC1 ad1Desc{};
+                a1->GetDesc1(&ad1Desc);
+                sameAdapter = (ad1Desc.AdapterLuid.LowPart == devAdDesc.AdapterLuid.LowPart &&
+                               ad1Desc.AdapterLuid.HighPart == devAdDesc.AdapterLuid.HighPart);
+                target = o;
+                foundAd = a1;
+                foundAd->AddRef();
+                break;
+            }
+            o->Release();
+        }
+        a1->Release();
     }
+    fac->Release();
 
     ID3D11Device* dupDevice = dev;
-    if (!target) {
-        // 跨显卡兜底：在所有 DXGI 适配器上查找该输出（例如笔记本核显屏）
-        IDXGIFactory1* fac = NULL;
-        if (SUCCEEDED(ad->GetParent(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
-            IDXGIAdapter1* foundAd = NULL;
-            for (UINT ai = 0; !target; ai++) {
-                IDXGIAdapter1* a1 = NULL;
-                if (fac->EnumAdapters1(ai, &a1) == DXGI_ERROR_NOT_FOUND) break;
-                for (UINT oi = 0; ; oi++) {
-                    IDXGIOutput* o = NULL;
-                    if (a1->EnumOutputs(oi, &o) == DXGI_ERROR_NOT_FOUND) break;
-                    DXGI_OUTPUT_DESC od; o->GetDesc(&od);
-                    if (!_wcsicmp(od.DeviceName, m.device.c_str())) {
-                        target = o;
-                        foundAd = a1;
-                        foundAd->AddRef();
-                        break;
-                    }
-                    o->Release();
-                }
-                a1->Release();
-            }
-            fac->Release();
-            if (target && foundAd) {
-                D3D_FEATURE_LEVEL fl;
-                D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-                HRESULT hrC = D3D11CreateDevice(foundAd, D3D_DRIVER_TYPE_UNKNOWN, NULL,
-                                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, want, 2,
-                                                D3D11_SDK_VERSION, &capDev, &fl, &capCtx);
-                foundAd->Release();
-                if (SUCCEEDED(hrC) && capDev && capCtx) {
-                    dupDevice = capDev;
-                    DmLog("屏幕采集：检测到跨显卡输出，已启用跨适配器采集路径");
-                } else {
-                    target->Release(); target = NULL;
-                }
-            } else if (foundAd) {
-                foundAd->Release();
-            }
+    if (target && !sameAdapter && foundAd) {
+        D3D_FEATURE_LEVEL fl;
+        D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+        HRESULT hrC = D3D11CreateDevice(foundAd, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, want, 2,
+                                        D3D11_SDK_VERSION, &capDev, &fl, &capCtx);
+        if (SUCCEEDED(hrC) && capDev && capCtx) {
+            dupDevice = capDev;
+            DmLog("屏幕采集：检测到跨适配器/虚拟屏输出 %S，已启用跨适配器采集路径", m.device.c_str());
+        } else {
+            DmLog("屏幕采集：跨适配器创建 D3D11 设备失败 hr=0x%08lX", (unsigned long)hrC);
+            target->Release(); target = NULL;
         }
     }
-    ad->Release();
+    if (foundAd) foundAd->Release();
     if (!target) { if (err) *err = "DXGI 里找不到对应输出"; return false; }
 
     // 优先使用 DXGI 1.5 DuplicateOutput1 显式请求 B8G8R8A8_UNORM (fmt=87)，
@@ -267,13 +270,12 @@ bool DmCapture::Acquire() {
         HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
         if (FAILED(hr)) {
-            // 锁屏 / 分辨率变化 / 权限变化：重建
-            DmLog("AcquireNextFrame 失败 hr=0x%08lX，重建采集", (unsigned long)hr);
+            // 锁屏 / 分辨率变化 / 增删显示器：立即标记需热重建并释放失效 dup，由主循环周期自动恢复
+            DmLog("AcquireNextFrame 失败 hr=0x%08lX（%S），标记重建采集", (unsigned long)hr, device.c_str());
             lastErr = (int)hr;
-            int idx = index;
-            std::wstring pref = device;
-            std::wstring excl = excludeDevice;
-            Start(dev, ctx, idx, pref, excl, NULL);
+            if (dup) { dup->Release(); dup = NULL; }
+            started = false;
+            needRestart = true;
             return false;
         }
         if (fi.LastPresentTime.QuadPart == 0 && tex != NULL) {
@@ -289,13 +291,17 @@ bool DmCapture::Acquire() {
                 if (!tex || w != sd.Width || h != sd.Height || texFmt != sd.Format) {
                     if (srv) { srv->Release(); srv = NULL; }
                     if (tex) { tex->Release(); tex = NULL; }
+                    UINT fmtSup = 0;
+                    bool canMip = SUCCEEDED(dev->CheckFormatSupport(sd.Format, &fmtSup)) &&
+                                  ((fmtSup & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0) &&
+                                  ((fmtSup & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0);
                     D3D11_TEXTURE2D_DESC td = sd;
                     td.Usage = D3D11_USAGE_DEFAULT;
-                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (canMip ? D3D11_BIND_RENDER_TARGET : 0);
                     td.CPUAccessFlags = 0;
-                    td.MiscFlags = 0;
+                    td.MiscFlags = canMip ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
                     td.ArraySize = 1;
-                    td.MipLevels = 1;
+                    td.MipLevels = canMip ? 0 : 1;
                     if (FAILED(dev->CreateTexture2D(&td, NULL, &tex))) {
                         DmLog("创建采集纹理失败 %ux%u fmt=%d", sd.Width, sd.Height, (int)sd.Format);
                     } else {
@@ -305,9 +311,10 @@ bool DmCapture::Acquire() {
                         D3D11_SHADER_RESOURCE_VIEW_DESC vd; ZeroMemory(&vd, sizeof(vd));
                         vd.Format = td.Format;
                         vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-                        vd.Texture2D.MipLevels = 1;
+                        vd.Texture2D.MostDetailedMip = 0;
+                        vd.Texture2D.MipLevels = canMip ? (UINT)-1 : 1;
                         dev->CreateShaderResourceView(tex, &vd, &srv);
-                        DmLog("采集尺寸 %ux%u fmt=%d", w, h, (int)td.Format);
+                        DmLog("采集尺寸 %ux%u fmt=%d mip=%d", w, h, (int)td.Format, canMip ? 1 : 0);
                     }
                 }
                 if (tex && srv) {
@@ -332,10 +339,12 @@ bool DmCapture::Acquire() {
                             if (SUCCEEDED(capCtx->Map(capStaging, 0, D3D11_MAP_READ, 0, &mp))) {
                                 ctx->UpdateSubresource(tex, 0, NULL, mp.pData, mp.RowPitch, 0);
                                 capCtx->Unmap(capStaging, 0);
+                                ctx->GenerateMips(srv);
                             }
                         }
                     } else {
-                        ctx->CopyResource(tex, src);
+                        ctx->CopySubresourceRegion(tex, 0, 0, 0, 0, src, 0, NULL);
+                        ctx->GenerateMips(srv);
                     }
                 }
                 src->Release();

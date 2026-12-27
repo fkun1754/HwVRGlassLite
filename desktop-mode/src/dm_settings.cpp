@@ -262,15 +262,17 @@ std::wstring DmHotkeyDisplay(const DmHotkey& hk) {
 void DmSettingsDefault(DmSettings* s) {
     memset(s, 0, sizeof(*s));
 
-    s->version = 2;
+    s->version = 4;
     s->enabled = 1;
+    s->dragMods = DMK_CTRL | DMK_ALT;
 
     // [display]
     s->monitorIndex = 0;
     s->monitorDevice[0] = 0;
+    s->selectedMonitors[0] = 0;
     s->distance = 2.0f;
-    s->scale = 4.29f;              // 桌面铺满视野（官方：整块面板 = 整个桌面）
-    s->curvature = 0.0f;
+    s->scale = 1.0f;
+    s->curvature = 35.0f;
     s->opacity = 1.0f;
     s->tiltDeg = 0.0f;
     s->keepLevel = 1;
@@ -292,11 +294,12 @@ void DmSettingsDefault(DmSettings* s) {
     s->gyroGateDeg = 0.0f;    // 0 = 不做噪声门，使用真实角速度
     s->autoRezero = 1;        // 拿起后自动归零
     s->oeEnabled = 1;         // 1€ 自适应低通：静止压抖动、转动不拖尾
-    s->oeMinCutoff = 1.0f;    // Hz：越小静止越稳（现在只在静止时启用，不会拖慢转头）
-    s->oeBeta = 0.05f;        // 度/秒：越大快速转动时延迟越小（0.012 → 0.05 明显更跟手）
-    s->oeStillSpeed = 4.0f;   // 度/秒：实测静止时角速度 p99≈2.1、最大 4.07 → 取 4.0
-    s->oeMoveCutoff = 15.0f;  // Hz：转动时用轻滤波（τ≈10ms），抹掉 IMU 离散更新造成的卡顿
+    s->oeMinCutoff = 0.25f;   // Hz：静止低截止频率，配合 ZUPT 消除桌面微颤
+    s->oeBeta = 0.05f;        // 度/秒：越大快速转动时延迟越小
+    s->oeStillSpeed = 4.0f;   // 度/秒
+    s->oeMoveCutoff = 16.0f;  // Hz：转动时轻滤波
     s->superres = 1.5f;       // 渲染分辨率倍数（1.0~2.0），默认 1.5×
+    s->sharpness = 0.35f;     // 桌面画面锐化（0.0~1.0），配合硬件 Mipmap 显著提升文字清晰度
     s->panX = 0.0f; s->panY = 0.0f;
     s->panoKind = 0;
     s->followRangeDeg = 20.0f;// 跟随触发范围
@@ -306,7 +309,7 @@ void DmSettingsDefault(DmSettings* s) {
     s->eyeMirrorY[0] = s->eyeMirrorY[1] = 0;
     s->eyeDx[0] = s->eyeDx[1] = 0.0f;
     s->eyeDy[0] = s->eyeDy[1] = 0.0f;
-    s->keepMouseOut = 0;
+    s->keepMouseOut = 1;
 
     // [mode]
     s->simYaw = 0.0f;
@@ -331,10 +334,16 @@ void DmSettingsDefault(DmSettings* s) {
     // [background]
     s->bgMode = 1;
     s->venvMode = 1;
+    s->lastBgMode = 1;
+    s->lastVenvMode = 1;
     s->panoPath[0] = 0;
     s->bgBrightness = 1.0f;
     s->passthroughMirror = 0;
     s->passthroughScale = 1.0f;
+    s->passthroughDistMm = 1300.0f;
+    s->passthroughCapMs = 42.0f;
+    s->passthroughPredMs = 14.0f;
+    s->passthroughPitchDeg = 8.4f;
 
     // [s3d]
     s->sbsMode = 0;              // 默认 2D：两眼显示同一幅桌面
@@ -343,6 +352,22 @@ void DmSettingsDefault(DmSettings* s) {
 
     // [imu]
     s->imuEnabled = 0;
+    s->dofMode = 0;              // 0 = 自动 6DoF（兼容回退 3DoF），1 = 仅 3DoF
+    s->handMode = 0;             // 0 = 关闭，1 = 手柄射线 (6DoF / CF20)，2 = 头手交互 (头瞄+手势)
+    s->ctrlGripMod = 1;
+    s->ctrlTrigger    = 7;       // 鼠标左键
+    s->ctrlStickClick = 1;       // 3D 合成轮转
+    s->ctrlMenuClick  = 2;       // 透视/背景切换
+    s->ctrlHomeLong   = 3;       // 长按重置定位
+    s->ctrlSecondary  = 4;       // 鼠标右键
+    s->ctrlPrimary    = 0;       // 无
+    s->cf20Trigger    = 7;       // 鼠标左键
+    s->cf20PadClick   = 7;       // 鼠标左键
+    s->cf20Back       = 4;       // 鼠标右键
+    s->cf20Home       = 3;       // 重置定位
+    s->cf20VolUp      = 8;       // 系统音量+
+    s->cf20VolDown    = 9;       // 系统音量-
+    s->cf20TargetMac[0] = 0;
     s->imuSource = 1;
     s->axisYaw = 0; s->axisPitch = 1; s->axisRoll = 2;
     s->signYaw = 1.0f; s->signPitch = 1.0f; s->signRoll = 0.0f;
@@ -402,12 +427,14 @@ void DmSettingsDefault(DmSettings* s) {
 }
 // ---------------- 夹取 ----------------
 void DmSettingsClamp(DmSettings* s) {
-        if (s->distance < 0.5f) s->distance = 0.5f;
-    if (s->distance > 10.0f) s->distance = 10.0f;
-    if (s->scale < 1.0f) s->scale = 1.0f;
-    if (s->scale > 10.0f) s->scale = 10.0f;
+    if (s->distance < 1.2f) s->distance = 1.2f;
+    if (s->distance > 3.5f) s->distance = 3.5f;
+    if (s->scale < 0.65f) s->scale = 0.65f;
+    if (s->scale > 1.45f) s->scale = 1.45f;
+    if (s->sharpness < 0.0f) s->sharpness = 0.0f;
+    if (s->sharpness > 1.0f) s->sharpness = 1.0f;
     if (s->curvature < 0.0f) s->curvature = 0.0f;
-    if (s->curvature > 50.0f) s->curvature = 50.0f;
+    if (s->curvature > 100.0f) s->curvature = 100.0f;
     if (s->opacity < 0.1f) s->opacity = 0.1f;
     if (s->opacity > 1.0f) s->opacity = 1.0f;
     if (s->tiltDeg < -15.0f) s->tiltDeg = -15.0f;
@@ -428,12 +455,24 @@ void DmSettingsClamp(DmSettings* s) {
     if (s->bgBrightness > 2.0f) s->bgBrightness = 2.0f;
     if (s->passthroughScale < 0.5f) s->passthroughScale = 0.5f;
     if (s->passthroughScale > 2.0f) s->passthroughScale = 2.0f;
+    if (s->passthroughDistMm < 400.0f) s->passthroughDistMm = 400.0f;
+    if (s->passthroughDistMm > 4000.0f) s->passthroughDistMm = 4000.0f;
+    if (s->passthroughCapMs < -100.0f) s->passthroughCapMs = -100.0f;
+    if (s->passthroughCapMs > 200.0f) s->passthroughCapMs = 200.0f;
+    if (s->passthroughPredMs < -50.0f) s->passthroughPredMs = -50.0f;
+    if (s->passthroughPredMs > 100.0f) s->passthroughPredMs = 100.0f;
+    if (s->passthroughPitchDeg < -45.0f) s->passthroughPitchDeg = -45.0f;
+    if (s->passthroughPitchDeg > 45.0f) s->passthroughPitchDeg = 45.0f;
     if (s->fovTanX < 0.05f) s->fovTanX = 0.05f;
     if (s->fovTanY < 0.05f) s->fovTanY = 0.05f;
     if (s->lensSupersample != 2) s->lensSupersample = 1;
     if (s->lensZoom < 0.2f) s->lensZoom = 0.2f;
     if (s->lensZoom > 5.0f) s->lensZoom = 5.0f;
     if (s->lensD < 0.001f) s->lensD = 0.01807f;
+    if (s->dofMode < 0 || s->dofMode > 1) s->dofMode = 0;
+    if (s->handMode < 0 || s->handMode > 3) s->handMode = 0;
+    if (s->lastBgMode < 0 || s->lastBgMode > 2) s->lastBgMode = 1;
+    if (s->lastVenvMode < 0 || s->lastVenvMode > 3) s->lastVenvMode = 1;
 }
 
 // ---------------- 载入 ----------------
@@ -442,7 +481,7 @@ bool DmSettingsLoad(DmSettings* s) {
     DmSettingsDefault(s);
 
     int fileVer = DmReadInt(L"general", L"version", 1, ini);
-    s->version = 2;
+    s->version = 4;
     s->enabled = DmReadInt(L"general", L"enabled", s->enabled, ini);
 
     s->monitorIndex = DmReadInt(L"display", L"monitor", s->monitorIndex, ini);
@@ -450,10 +489,20 @@ bool DmSettingsLoad(DmSettings* s) {
         std::wstring dev = DmReadStr(L"display", L"monitor_device", L"", ini);
         wcsncpy(s->monitorDevice, dev.c_str(), 63);
         s->monitorDevice[63] = 0;
+        std::wstring sel = DmReadStr(L"display", L"monitors", L"", ini);
+        wcsncpy(s->selectedMonitors, sel.c_str(), 255);
+        s->selectedMonitors[255] = 0;
     }
     s->distance = DmReadFloat(L"display", L"distance", s->distance, ini);
     s->scale = DmReadFloat(L"display", L"scale", s->scale, ini);
     s->curvature = DmReadFloat(L"display", L"curvature", s->curvature, ini);
+    if (fileVer < 3) {
+        if (s->curvature > 0.0f && s->curvature <= 50.0f) s->curvature *= 2.0f;
+    }
+    if (fileVer < 4) {
+        if (s->scale < 0.65f || s->scale > 1.45f) s->scale = 1.0f;
+        if (s->distance < 1.2f || s->distance > 3.5f) s->distance = 2.0f;
+    }
     s->opacity = DmReadFloat(L"display", L"opacity", s->opacity, ini);
     s->tiltDeg = DmReadFloat(L"display", L"tilt", s->tiltDeg, ini);
     s->keepLevel = DmReadInt(L"display", L"keep_level", s->keepLevel, ini);
@@ -504,6 +553,7 @@ bool DmSettingsLoad(DmSettings* s) {
     s->oeStillSpeed = DmReadFloat(L"imu", L"oe_still_speed", s->oeStillSpeed, ini);
     s->oeMoveCutoff = DmReadFloat(L"imu", L"oe_move_cutoff", s->oeMoveCutoff, ini);
     s->superres = DmReadFloat(L"display", L"superres", s->superres, ini);
+    s->sharpness = DmReadFloat(L"display", L"sharpness", s->sharpness, ini);
     s->panX = DmReadFloat(L"display", L"pan_x", s->panX, ini);
     s->panY = DmReadFloat(L"display", L"pan_y", s->panY, ini);
     s->panoKind = DmReadInt(L"background", L"pano_kind", s->panoKind, ini);
@@ -521,6 +571,8 @@ bool DmSettingsLoad(DmSettings* s) {
     // [background]
     s->bgMode = DmReadInt(L"background", L"mode", s->bgMode, ini);
     s->venvMode = DmReadInt(L"background", L"venv", s->venvMode, ini);
+    s->lastBgMode = DmReadInt(L"background", L"last_mode", (s->bgMode != 3 ? s->bgMode : 1), ini);
+    s->lastVenvMode = DmReadInt(L"background", L"last_venv", (s->bgMode != 3 ? s->venvMode : 1), ini);
     {
         std::wstring pano = DmReadStr(L"background", L"panorama", L"", ini);
         wcsncpy(s->panoPath, pano.c_str(), MAX_PATH - 1);
@@ -529,6 +581,10 @@ bool DmSettingsLoad(DmSettings* s) {
     s->bgBrightness = DmReadFloat(L"background", L"brightness", s->bgBrightness, ini);
     s->passthroughMirror = DmReadInt(L"background", L"pt_mirror", s->passthroughMirror, ini);
     s->passthroughScale = DmReadFloat(L"background", L"pt_scale", s->passthroughScale, ini);
+    s->passthroughDistMm = DmReadFloat(L"background", L"pt_dist", s->passthroughDistMm, ini);
+    s->passthroughCapMs = DmReadFloat(L"background", L"pt_atw_cap_ms", s->passthroughCapMs, ini);
+    s->passthroughPredMs = DmReadFloat(L"background", L"pt_atw_pred_ms", s->passthroughPredMs, ini);
+    s->passthroughPitchDeg = DmReadFloat(L"background", L"pt_pitch", s->passthroughPitchDeg, ini);
 
     // [s3d]
     s->sbsMode = DmReadInt(L"s3d", L"mode", s->sbsMode, ini);
@@ -537,6 +593,22 @@ bool DmSettingsLoad(DmSettings* s) {
 
     // [imu]
     s->imuEnabled = DmReadInt(L"imu", L"enabled", s->imuEnabled, ini);
+    s->dofMode = DmReadInt(L"imu", L"dof_mode", s->dofMode, ini);
+    s->handMode = DmReadInt(L"mode", L"hand_mode", s->handMode, ini);
+    s->ctrlGripMod    = DmReadInt(L"ctrl_bind", L"grip_mod",    s->ctrlGripMod, ini);
+    s->ctrlTrigger    = DmReadInt(L"ctrl_bind", L"trigger_click", s->ctrlTrigger, ini);
+    s->ctrlStickClick = DmReadInt(L"ctrl_bind", L"stick_click", s->ctrlStickClick, ini);
+    s->ctrlMenuClick  = DmReadInt(L"ctrl_bind", L"menu_click",  s->ctrlMenuClick, ini);
+    s->ctrlHomeLong   = DmReadInt(L"ctrl_bind", L"home_long",   s->ctrlHomeLong, ini);
+    s->ctrlSecondary  = DmReadInt(L"ctrl_bind", L"secondary",   s->ctrlSecondary, ini);
+    s->ctrlPrimary    = DmReadInt(L"ctrl_bind", L"primary",     s->ctrlPrimary, ini);
+    s->cf20Trigger    = DmReadInt(L"cf20_bind", L"trigger",     s->cf20Trigger, ini);
+    s->cf20PadClick   = DmReadInt(L"cf20_bind", L"pad_click",   s->cf20PadClick, ini);
+    s->cf20Back       = DmReadInt(L"cf20_bind", L"back",        s->cf20Back, ini);
+    s->cf20Home       = DmReadInt(L"cf20_bind", L"home",        s->cf20Home, ini);
+    s->cf20VolUp      = DmReadInt(L"cf20_bind", L"vol_up",      s->cf20VolUp, ini);
+    s->cf20VolDown    = DmReadInt(L"cf20_bind", L"vol_down",    s->cf20VolDown, ini);
+    GetPrivateProfileStringW(L"cf20", L"target_mac", L"", s->cf20TargetMac, 32, ini.c_str());
     s->imuSource = DmReadInt(L"imu", L"source", s->imuSource, ini);
     s->axisYaw = DmReadInt(L"imu", L"axis_yaw", s->axisYaw, ini);
     s->axisPitch = DmReadInt(L"imu", L"axis_pitch", s->axisPitch, ini);
@@ -594,6 +666,23 @@ bool DmSettingsLoad(DmSettings* s) {
         if (DmHotkeyParse(t, &hk)) s->hk[i] = hk;
         else { s->hk[i].vk = 0; s->hk[i].mods = 0; }
     }
+    {
+        std::wstring dm = DmReadStr(L"hotkeys", L"drag_mod", L"", ini);
+        if (!dm.empty()) {
+            std::wstring lo;
+            for (size_t i = 0; i < dm.size(); i++) lo += (wchar_t)towlower(dm[i]);
+            if (lo == L"none" || lo == L"off") {
+                s->dragMods = 0;
+            } else {
+                int m = 0;
+                if (lo.find(L"ctrl")  != std::wstring::npos) m |= DMK_CTRL;
+                if (lo.find(L"alt")   != std::wstring::npos) m |= DMK_ALT;
+                if (lo.find(L"shift") != std::wstring::npos) m |= DMK_SHIFT;
+                if (lo.find(L"win")   != std::wstring::npos) m |= DMK_WIN;
+                if (m != 0) s->dragMods = m;
+            }
+        }
+    }
 
     DmSettingsClamp(s);
     return true;
@@ -607,6 +696,7 @@ bool DmSettingsSave(const DmSettings* s) {
 
     DmWriteInt(L"display", L"monitor", s->monitorIndex, ini);
     DmWriteStr(L"display", L"monitor_device", std::wstring(s->monitorDevice), ini);
+    DmWriteStr(L"display", L"monitors", std::wstring(s->selectedMonitors), ini);
     DmWriteFloat(L"display", L"distance", s->distance, ini);
     DmWriteFloat(L"display", L"scale", s->scale, ini);
     DmWriteFloat(L"display", L"curvature", s->curvature, ini);
@@ -658,6 +748,7 @@ bool DmSettingsSave(const DmSettings* s) {
     DmWriteFloat(L"imu", L"oe_still_speed", s->oeStillSpeed, ini);
     DmWriteFloat(L"imu", L"oe_move_cutoff", s->oeMoveCutoff, ini);
     DmWriteFloat(L"display", L"superres", s->superres, ini);
+    DmWriteFloat(L"display", L"sharpness", s->sharpness, ini);
     DmWriteFloat(L"display", L"pan_x", s->panX, ini);
     DmWriteFloat(L"display", L"pan_y", s->panY, ini);
     DmWriteInt(L"background", L"pano_kind", s->panoKind, ini);
@@ -674,16 +765,38 @@ bool DmSettingsSave(const DmSettings* s) {
 
     DmWriteInt(L"background", L"mode", s->bgMode, ini);
     DmWriteInt(L"background", L"venv", s->venvMode, ini);
+    DmWriteInt(L"background", L"last_mode", s->lastBgMode, ini);
+    DmWriteInt(L"background", L"last_venv", s->lastVenvMode, ini);
     DmWriteStr(L"background", L"panorama", std::wstring(s->panoPath), ini);
     DmWriteFloat(L"background", L"brightness", s->bgBrightness, ini);
     DmWriteInt(L"background", L"pt_mirror", s->passthroughMirror, ini);
     DmWriteFloat(L"background", L"pt_scale", s->passthroughScale, ini);
+    DmWriteFloat(L"background", L"pt_dist", s->passthroughDistMm, ini);
+    DmWriteFloat(L"background", L"pt_atw_cap_ms", s->passthroughCapMs, ini);
+    DmWriteFloat(L"background", L"pt_atw_pred_ms", s->passthroughPredMs, ini);
+    DmWriteFloat(L"background", L"pt_pitch", s->passthroughPitchDeg, ini);
 
     DmWriteInt(L"s3d", L"mode", s->sbsMode, ini);
     DmWriteInt(L"s3d", L"swap_eyes", s->swapEyes, ini);
     DmWriteFloat(L"s3d", L"parallax", s->parallax, ini);
 
     DmWriteInt(L"imu", L"enabled", s->imuEnabled, ini);
+    DmWriteInt(L"imu", L"dof_mode", s->dofMode, ini);
+    DmWriteInt(L"mode", L"hand_mode", s->handMode, ini);
+    DmWriteInt(L"ctrl_bind", L"grip_mod",      s->ctrlGripMod, ini);
+    DmWriteInt(L"ctrl_bind", L"trigger_click", s->ctrlTrigger, ini);
+    DmWriteInt(L"ctrl_bind", L"stick_click",   s->ctrlStickClick, ini);
+    DmWriteInt(L"ctrl_bind", L"menu_click",  s->ctrlMenuClick, ini);
+    DmWriteInt(L"ctrl_bind", L"home_long",   s->ctrlHomeLong, ini);
+    DmWriteInt(L"ctrl_bind", L"secondary",   s->ctrlSecondary, ini);
+    DmWriteInt(L"ctrl_bind", L"primary",     s->ctrlPrimary, ini);
+    DmWriteInt(L"cf20_bind", L"trigger",     s->cf20Trigger, ini);
+    DmWriteInt(L"cf20_bind", L"pad_click",   s->cf20PadClick, ini);
+    DmWriteInt(L"cf20_bind", L"back",        s->cf20Back, ini);
+    DmWriteInt(L"cf20_bind", L"home",        s->cf20Home, ini);
+    DmWriteInt(L"cf20_bind", L"vol_up",      s->cf20VolUp, ini);
+    DmWriteInt(L"cf20_bind", L"vol_down",    s->cf20VolDown, ini);
+    WritePrivateProfileStringW(L"cf20", L"target_mac", s->cf20TargetMac, ini.c_str());
     DmWriteInt(L"imu", L"source", s->imuSource, ini);
     DmWriteInt(L"imu", L"axis_yaw", s->axisYaw, ini);
     DmWriteInt(L"imu", L"axis_pitch", s->axisPitch, ini);

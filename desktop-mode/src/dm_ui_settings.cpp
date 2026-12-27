@@ -27,9 +27,10 @@ static void BuildFields(DmSettings* s) {
     auto I = [&](const wchar_t* n, int* p, float mn, float mx) { g_fields.push_back({ n, FK_INT, NULL, p, mn, mx }); };
     auto B = [&](const wchar_t* n, int* p) { g_fields.push_back({ n, FK_BOOL, NULL, p, 0, 1 }); };
 
-    F(L"距离 distance (m)", &s->distance, 0.6f, 10.0f);
-    F(L"尺寸 scale", &s->scale, 0.3f, 8.0f);
-    F(L"曲面 curvature (0-5)", &s->curvature, 0.0f, 50.0f);
+    F(L"距离 distance (1.2-3.5m)", &s->distance, 1.2f, 3.5f);
+    F(L"尺寸 scale (0.65-1.45)", &s->scale, 0.65f, 1.45f);
+    F(L"锐化 sharpness (0-1)", &s->sharpness, 0.0f, 1.0f);
+    F(L"曲面 curvature (0-100%)", &s->curvature, 0.0f, 100.0f);
     F(L"透明度 opacity", &s->opacity, 0.1f, 1.0f);
     F(L"下倾 tilt", &s->tiltDeg, -15.0f, 15.0f);
     F(L"基准视场 fov_base", &s->fovBaseDeg, 20.0f, 110.0f);
@@ -38,6 +39,7 @@ static void BuildFields(DmSettings* s) {
     F(L"每眼半视角 X (tan)", &s->fovTanX, 0.2f, 3.0f);
     F(L"每眼半视角 Y (tan)", &s->fovTanY, 0.2f, 3.0f);
     B(L"跟随头部（关=悬停）", &s->followMode);
+    I(L"头手交互 0关/1手柄/2头瞄+手势", &s->handMode, 0, 2);
     F(L"死区 deadzone (°)", &s->deadZoneDeg, 0.0f, 40.0f);
     F(L"滞回 hold (°)", &s->holdDeg, 0.0f, 20.0f);
     F(L"平滑 tau (s)", &s->tau, 0.05f, 3.0f);
@@ -47,6 +49,7 @@ static void BuildFields(DmSettings* s) {
     I(L"虚拟环境 0渐变/1天空/2全景", &s->venvMode, 0, 2);
     F(L"背景亮度", &s->bgBrightness, 0.2f, 2.0f);
     B(L"透视左右镜像 pt_mirror", &s->passthroughMirror);
+    F(L"透视会聚距离 pt_dist(mm)", &s->passthroughDistMm, 400.0f, 4000.0f);
     I(L"SBS 3D 0关/1半宽/2全宽/3上下", &s->sbsMode, 0, 3);
     B(L"交换左右眼", &s->swapEyes);
     F(L"立体视差 parallax", &s->parallax, -0.05f, 0.05f);
@@ -60,9 +63,9 @@ static void BuildFields(DmSettings* s) {
 }
 // ---------------- 控件创建 ----------------
 static void CreateControls(HWND h) {
-    const int rowH = 26;
+    const int rowH = 22;
     const int lx = 12, lw = 210, ex = 226, ew = 96;
-    g_font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
 
     for (size_t i = 0; i < g_fields.size(); i++) {
         int y = 10 + (int)i * rowH;

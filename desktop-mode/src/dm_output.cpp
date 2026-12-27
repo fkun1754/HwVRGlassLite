@@ -5,6 +5,7 @@
 #include <vector>
 
 const wchar_t* kDmOutputClass = L"DmOutputWnd";
+volatile LONG g_dmDisplayChanged = 0;
 
 struct MonEntry { HMONITOR h; RECT r; std::wstring dev, name; };
 
@@ -35,7 +36,8 @@ int DmFindGlassesMonitorIndex() {
         std::wstring n = v[i].name + v[i].dev;
         for (auto& c : n) c = towupper(c);
         if (n.find(L"HUAWEI") != std::wstring::npos || n.find(L"HWV") != std::wstring::npos ||
-            (w == 3200 && h == 1600))
+            n.find(L"AV03") != std::wstring::npos ||
+            (w == 3200 && h == 1600) || (w == 1600 && h == 3200))
             return (int)i;
     }
     return -1;
@@ -48,6 +50,10 @@ static LRESULT CALLBACK OutWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
         EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_DISPLAYCHANGE) {
+        InterlockedExchange(&g_dmDisplayChanged, 1);
         return 0;
     }
     if (m == WM_ERASEBKGND) return 1;
@@ -194,7 +200,7 @@ bool DmOutput::Create(ID3D11Device* dev, int monitorIndex, std::string* err, boo
     sd.Stereo = FALSE;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2;
+    sd.BufferCount = 3;
     sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -262,12 +268,60 @@ bool DmOutput::Create(ID3D11Device* dev, int monitorIndex, std::string* err, boo
     return true;
 }
 
+bool DmOutput::SyncPosition(ID3D11Device* dev) {
+    if (!hwnd) return false;
+    auto mons = EnumMons();
+    int idx = -1;
+    if (!deviceName.empty()) {
+        for (size_t i = 0; i < mons.size(); i++) {
+            if (_wcsicmp(mons[i].dev.c_str(), deviceName.c_str()) == 0) { idx = (int)i; break; }
+        }
+    }
+    if (idx < 0) idx = DmFindGlassesMonitorIndex();
+    if (idx < 0 || idx >= (int)mons.size()) return false;
+
+    deviceName = mons[idx].dev;
+    RECT mr = mons[idx].r;
+    int mw = mr.right - mr.left;
+    int mh = mr.bottom - mr.top;
+    if (mw <= 0 || mh <= 0) return false;
+
+    RECT wr = {0, 0, 0, 0};
+    GetWindowRect(hwnd, &wr);
+    bool moved = (wr.left != mr.left || wr.top != mr.top || (wr.right - wr.left) != mw || (wr.bottom - wr.top) != mh);
+    bool resized = ((uint32_t)mw != w || (uint32_t)mh != h);
+    if (moved) {
+        SetWindowPos(hwnd, HWND_TOPMOST, mr.left, mr.top, mw, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        DmLog("输出窗口已跟随眼镜屏新排布：%S -> (%ld,%ld) %dx%d",
+              deviceName.c_str(), mr.left, mr.top, mw, mh);
+    }
+    if (resized && swap && dev) {
+        if (backRtv) { backRtv->Release(); backRtv = NULL; }
+        if (backTex) { backTex->Release(); backTex = NULL; }
+        HRESULT hr = swap->ResizeBuffers(0, (UINT)mw, (UINT)mh, DXGI_FORMAT_UNKNOWN, 0);
+        if (SUCCEEDED(hr) && SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backTex))) {
+            dev->CreateRenderTargetView(backTex, NULL, &backRtv);
+            w = (uint32_t)mw;
+            h = (uint32_t)mh;
+            DmLog("输出交换链已重建尺寸：%ux%u", w, h);
+        } else {
+            DmLog("输出交换链 ResizeBuffers 失败 hr=0x%08lX", (unsigned long)hr);
+        }
+    }
+    return moved || resized;
+}
+
 void DmOutput::Present(ID3D11DeviceContext* ctx, ID3D11Texture2D* src, bool vsync) {
     if (!swap || !backTex || !src) return;
     ctx->CopyResource(backTex, src);
     HRESULT hr = swap->Present(vsync ? 1 : 0, 0);   // 跟显示器刷新（90Hz）
     static int n = 0;
-    if (n < 3 || (n % 300) == 0) DmLog("Present #%d hr=0x%08lX", n, (unsigned long)hr);
+    static int errLogged = 0;
+    if (n == 0) {
+        DmLog("Present #0 hr=0x%08lX", (unsigned long)hr);
+    } else if (FAILED(hr) && (errLogged++ < 5 || (errLogged % 120) == 0)) {
+        DmLog("Present #%d 异常 hr=0x%08lX", n, (unsigned long)hr);
+    }
     n++;
 }
 

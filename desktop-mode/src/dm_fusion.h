@@ -1,12 +1,11 @@
-// dm_fusion.h —— 9 轴姿态融合（Mahony MARG，显式向量版）
+// dm_fusion.h —— 6 轴重力+陀螺姿态融合 + 静态零速锁定 ZUPT（桌面 3DoF 专用：禁用磁力计防室内漂移）
 //
-// 输入（全部来自官方 Hmd.dll 的 getRawPose，语义已由逆向确认）：
-//   acc  m/s²   静止时指向【重力方向】（即 -Y 世界向上），实测 (0.2, -9.75, -0.3)
+// 输入（来自官方 Hmd.dll 的 getRawPose）：
+//   acc  m/s²   静止时指向【重力方向】（即 -Y 世界向上）
 //   gyro rad/s  角速度
-//   mag  µT     磁力计，实测模长 ≈ 36 µT（地磁）
+//   mag  µT     磁力计（桌面相对 3DoF 不使用，彻底避免开机向右/单向磁力漂移）
 //
-// 约定：世界系 +X 右、+Y 上、+Z 后（-Z 前），与 dm_math.h 的 Mat/M4FromQuat 一致。
-// 设备系与世界系轴向一致（静止时设备 +Y 向上），不需要额外轴向置换。
+// 约定：世界系 +X 右、+Y 上、+Z 后（-Z 前），与 dm_math.h 一致。
 #pragma once
 #include <math.h>
 
@@ -14,21 +13,30 @@ struct DmFusion {
     float qw, qx, qy, qz;   // 姿态四元数（体 → 世界）
     float bx, by, bz;       // 陀螺零偏（rad/s）
     float Kp, Ki;
-    float gyroGate;      // 角速度噪声门（rad/s）：低于它视为静止抖动，角速度归零
+    float gyroGate;         // 陀螺静止死区（rad/s）
+    float stillSec;         // 连续静止计时（秒）
+    bool  isStill;          // 当前是否处于静止锁定态
     bool  inited;
+    bool  attInited;        // 是否已用首帧重力初始化 Pitch/Roll
     int   frames;
+    float bootBiasSum[3];
+    int   bootBiasCnt;
 
     void Init() {
         qw = 1; qx = qy = qz = 0;
         bx = by = bz = 0;
         gyroGate = Rad(1.5f);
-        Kp = 2.0f;          // 重力/地磁校正强度（约 0.5s 收敛）
-        Ki = 0.05f;         // 零偏积分
+        Kp = 1.4f;          // 重力校正强度
+        Ki = 0.03f;         // 零偏积分
+        stillSec = 0.0f;
+        isStill = false;
         inited = true;
+        attInited = false;
         frames = 0;
+        bootBiasSum[0] = bootBiasSum[1] = bootBiasSum[2] = 0.0f;
+        bootBiasCnt = 0;
     }
 
-    // 用四元数旋转向量（q: 体 → 世界）
     static void RotQ(float w, float x, float y, float z, const float v[3], float o[3]) {
         float tx = 2.0f * (y * v[2] - z * v[1]);
         float ty = 2.0f * (z * v[0] - x * v[2]);
@@ -40,64 +48,129 @@ struct DmFusion {
 
     static float Rad(float d) { return d * 3.14159265f / 180.0f; }
 
-    void Update(const float acc[3], const float g[3], const float mag[3], float dt) {
+    void Update(const float acc[3], const float g[3], const float /*mag*/[3], float dt) {
         if (!inited) Init();
         if (dt <= 0.0f || dt > 0.5f) return;
 
-        // ★ 角速度噪声门：静止时的轻微抖动让角速度直接归零（不积分、不漂移）；
-        //   只在真正转头（角速度超过门限）时才把真实角速度送进融合。
-        float gx = g[0], gy = g[1], gz = g[2];
-        if (gyroGate > 1e-5f) {
-            float rate = sqrtf(gx * gx + gy * gy + gz * gz);
-            if (rate < gyroGate) { gx = gy = gz = 0.0f; }
-        }
-
-        // 世界向上在体坐标里的实测方向 = -acc 归一化
-        float aUp[3] = { -acc[0], -acc[1], -acc[2] };
+        // Hmd.dll 原始加速度静止时指向 +Y（比力方向 = 世界向上），切勿取反，否则 q 倒置且运动时与陀螺仪反向打架导致画面越转越斜
+        float aUp[3] = { acc[0], acc[1], acc[2] };
         float na = sqrtf(aUp[0] * aUp[0] + aUp[1] * aUp[1] + aUp[2] * aUp[2]);
         if (na < 1e-3f) return;
         aUp[0] /= na; aUp[1] /= na; aUp[2] /= na;
 
-        // 当前估计：世界 +Y 在体坐标里的方向 = q* 旋转 (0,1,0)
+        // 首帧直接用重力向量一步对齐 Pitch / Roll（yaw=0），避免开机前几秒缓慢收敛造成视觉漂移
+        if (!attInited) {
+            attInited = true;
+            // 求最短旋转四元数 q 将体坐标 aUp 旋转到世界坐标 (0, 1, 0)
+            float dot = aUp[1];
+            if (dot > 0.9999f) {
+                qw = 1.0f; qx = qy = qz = 0.0f;
+            } else if (dot < -0.9995f) {
+                qw = 0.0f; qx = 1.0f; qy = 0.0f; qz = 0.0f;
+            } else {
+                // cross(aUp, (0,1,0)) = (-aUp[2], 0, aUp[0])
+                float cx = -aUp[2], cy = 0.0f, cz = aUp[0];
+                float w = 1.0f + dot;
+                float n = sqrtf(w * w + cx * cx + cy * cy + cz * cz);
+                if (n > 1e-6f) { qw = w / n; qx = cx / n; qy = cy / n; qz = cz / n; }
+            }
+            frames = 1;
+            return;
+        }
+
+        // 启动前 45 帧（~0.5 秒）快速采集静止陀螺零偏均值，消除开机恒定零偏导致的缓慢单向漂移
+        if (frames <= 45) {
+            float gRawMag = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+            if (gRawMag < Rad(5.0f)) {
+                bootBiasSum[0] += g[0];
+                bootBiasSum[1] += g[1];
+                bootBiasSum[2] += g[2];
+                bootBiasCnt++;
+                bx = bootBiasSum[0] / (float)bootBiasCnt;
+                by = bootBiasSum[1] / (float)bootBiasCnt;
+                bz = bootBiasSum[2] / (float)bootBiasCnt;
+            }
+        }
+
+        float rawGx = g[0] - bx;
+        float rawGy = g[1] - by;
+        float rawGz = g[2] - bz;
+        float rate = sqrtf(rawGx * rawGx + rawGy * rawGy + rawGz * rawGz);
+
+        // 静态检测（ZUPT）：头显静止时锁定偏航并持续微调陀螺零偏
+        const float stillThr = (gyroGate > Rad(1.2f)) ? gyroGate : Rad(1.6f);
+        const float exitThr  = stillThr * 1.45f;
+        bool accStable = (fabsf(na - 9.81f) < 0.45f);
+        if (frames > 45) {
+            if (!isStill) {
+                if (rate < stillThr && accStable) {
+                    stillSec += dt;
+                    if (stillSec >= 0.18f) isStill = true;
+                } else {
+                    stillSec = 0.0f;
+                }
+            } else {
+                if (rate > exitThr || !accStable) {
+                    isStill = false;
+                    stillSec = 0.0f;
+                }
+            }
+        } else {
+            isStill = false;
+            stillSec = 0.0f;
+        }
+
+        // 计算体坐标系下的重力误差 e = aUp × upB（其世界系分量恒垂直于 +Y，纯 Pitch/Roll 修正，绝不引起水平 Yaw 漂移）
         float upB[3];
         float one[3] = { 0, 1, 0 };
         RotQ(qw, -qx, -qy, -qz, one, upB);
-
-        // 误差 = 实测上 × 估计上
         float ex = aUp[1] * upB[2] - aUp[2] * upB[1];
         float ey = aUp[2] * upB[0] - aUp[0] * upB[2];
         float ez = aUp[0] * upB[1] - aUp[1] * upB[0];
 
-        // 磁力计：把实测磁矢量转到世界系，取其水平方向作为“北”的参考
-        float nm = sqrtf(mag[0] * mag[0] + mag[1] * mag[1] + mag[2] * mag[2]);
-        if (nm > 8.0f) {
-            float mB[3] = { mag[0] / nm, mag[1] / nm, mag[2] / nm };
-            float mW[3];
-            RotQ(qw, qx, qy, qz, mB, mW);           // 世界系里的磁矢量
-            float horiz = sqrtf(mW[0] * mW[0] + mW[2] * mW[2]);
-            if (horiz > 1e-3f) {
-                // 期望：北 = 世界 -Z，垂直分量保留实测值
-                float expW[3] = { 0.0f, mW[1], -horiz };
-                float n2 = sqrtf(expW[1] * expW[1] + expW[2] * expW[2]);
-                if (n2 > 1e-3f) {
-                    expW[1] /= n2; expW[2] /= n2;
-                    float expB[3];
-                    RotQ(qw, -qx, -qy, -qz, expW, expB);   // 期望磁矢量在体坐标
-                    ex += mB[1] * expB[2] - mB[2] * expB[1];
-                    ey += mB[2] * expB[0] - mB[0] * expB[2];
-                    ez += mB[0] * expB[1] - mB[1] * expB[0];
-                }
-            }
+        if (isStill) {
+            // 静止锁定态：在线学习陀螺零偏，同时仅用重力柔顺回正残余水平倾斜（零 Yaw 漂移）
+            const float biasAlpha = (dt < 0.05f) ? (dt * 0.40f) : 0.02f;
+            bx += (g[0] - bx) * biasAlpha;
+            by += (g[1] - by) * biasAlpha;
+            bz += (g[2] - bz) * biasAlpha;
+
+            const float kStill = 1.8f;
+            float gx = kStill * ex, gy = kStill * ey, gz = kStill * ez;
+            float hd = 0.5f * dt;
+            float q0 = qw, q1 = qx, q2 = qy, q3 = qz;
+            float n0 = q0 + hd * (-q1 * gx - q2 * gy - q3 * gz);
+            float n1 = q1 + hd * ( q0 * gx + q2 * gz - q3 * gy);
+            float n2 = q2 + hd * ( q0 * gy - q1 * gz + q3 * gx);
+            float n3 = q3 + hd * ( q0 * gz + q1 * gy - q2 * gx);
+            float nn = sqrtf(n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3);
+            if (nn > 1e-6f) { qw = n0 / nn; qx = n1 / nn; qy = n2 / nn; qz = n3 / nn; }
+            frames++;
+            return;
         }
 
-        // 零偏积分
-        bx -= Ki * ex * dt;
-        by -= Ki * ey * dt;
-        bz -= Ki * ez * dt;
+        // 软死区：消除临界角速度微抖，保持连续过渡
+        float gx = rawGx, gy = rawGy, gz = rawGz;
+        if (gyroGate > 1e-5f && rate < gyroGate) {
+            float s = rate / gyroGate;
+            s = s * s;
+            gx *= s; gy *= s; gz *= s;
+        }
 
-        gx = gx - bx + Kp * ex;
-        gy = gy - by + Kp * ey;
-        gz = gz - bz + Kp * ez;
+        // 自适应重力增益：线加速度平稳时强力锁定水平面，剧烈甩头/冲击时减弱以防瞬时假倾斜
+        float accDev = fabsf(na - 9.81f);
+        float kpEff = (accDev < 0.8f) ? 2.2f : ((accDev < 2.0f) ? Kp : 0.35f);
+
+        // 零偏积分（仅在非剧烈运动且加速度平稳时）
+        if (rate < Rad(40.0f) && accDev < 1.2f) {
+            bx -= Ki * ex * dt;
+            by -= Ki * ey * dt;
+            bz -= Ki * ez * dt;
+        }
+
+        gx = gx + kpEff * ex;
+        gy = gy + kpEff * ey;
+        gz = gz + kpEff * ez;
 
         // q' = 0.5 * q ⊗ (0, g)
         float hd = 0.5f * dt;
@@ -118,6 +191,6 @@ struct DmFusion {
         if (sinp < -1.0f) sinp = -1.0f;
         *pitch = asinf(sinp) * 57.29578f;
         *roll  = atan2f(2.0f * (qw * qz + qx * qy), 1.0f - 2.0f * (qx * qx + qz * qz)) * 57.29578f;
-        *yaw   = atan2f(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qy * qy + qz * qz)) * 57.29578f;
+        *yaw   = atan2f(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qx * qx + qy * qy)) * 57.29578f;
     }
 };
