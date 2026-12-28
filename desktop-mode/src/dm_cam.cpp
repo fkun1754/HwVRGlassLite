@@ -218,15 +218,17 @@ void DmCam::TryLoadCamPatchIni() {
         calib.realBaseMm    = ReadPatchFloat(ini, L"cam_real_base_mm", calib.realBaseMm);
         calib.syncDistMm    = ReadPatchFloat(ini, L"cam_sync_dist_mm", calib.syncDistMm);
         calib.useBouguet    = (ReadPatchFloat(ini, L"cam_bouguet", (float)calib.useBouguet) > 0.5f) ? 1 : 0;
-        calib.atwOn         = (ReadPatchFloat(ini, L"cam_atw",     (float)calib.atwOn) > 0.5f) ? 1 : 0;
-        calib.atwCapMs      = ReadPatchFloat(ini, L"cam_atw_cap_ms",  calib.atwCapMs);
-        calib.atwPredMs     = ReadPatchFloat(ini, L"cam_atw_pred_ms", calib.atwPredMs);
+        // ★★ 桌面模式独立渲染（无 SteamVR 合成器），必须保持 90Hz 3DoF ATW 开启，
+        //    绝不继承 VR 模式 cam_patch.ini 的 cam_atw=0；仅在显式配置 dm_atw 时覆盖。
+        calib.atwOn         = (ReadPatchFloat(ini, L"dm_atw", 1.0f) > 0.5f) ? 1 : 0;
+        calib.atwCapMs      = ReadPatchFloat(ini, L"dm_atw_cap_ms",  42.0f);
+        calib.atwPredMs     = ReadPatchFloat(ini, L"dm_atw_pred_ms", 14.0f);
         calib.gamma         = ReadPatchFloat(ini, L"cam_gamma",       calib.gamma);
         float ipd = ReadPatchFloat(ini, L"cam_ipd_mm", 0.0f);
         if (ipd > 40.0f && ipd < 85.0f) calib.ipdMm = ipd;
         calib.swapEyes = (ReadPatchFloat(ini, L"cam_swap", 0.0f) > 0.5f) ? 1 : 0;
-        DmLog("透视：已加载校准文件 %ls（bouguet=%d base=%.1fmm z0=%.0fmm cap=%.1fms pred=%.1fms gamma=%.2f）",
-              candidates[i].c_str(), calib.useBouguet, calib.realBaseMm, calib.syncDistMm,
+        DmLog("透视：已加载校准文件 %ls（bouguet=%d atw=%d base=%.1fmm z0=%.0fmm cap=%.1fms pred=%.1fms gamma=%.2f）",
+              candidates[i].c_str(), calib.useBouguet, calib.atwOn, calib.realBaseMm, calib.syncDistMm,
               calib.atwCapMs, calib.atwPredMs, calib.gamma);
         break;
     }

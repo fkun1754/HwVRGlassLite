@@ -47,6 +47,7 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 ## 更新日志
 
+- 1.6.1 修复 VR 模式下退出 SteamVR 后反复自动重启的问题；SteamVR 透视升级 2x 超采样（1280×960/眼 + CAS 锐化）并接入同步双目帧回调，彻底消除闪烁并同步桌面亮度与色调曲线；使用 RouteClock 到达时间戳精准对齐头姿以消除转头卡顿与果冻晃动；桌面模式独立保留 90Hz ATW 流畅重投影
 - 1.6.0 全面兼容 6DoF 与 3DoF（自动检测 6DoF 套件并无缝回退 3DoF）；新增 6DoF 双手柄交互（3D 模型、握持抓取移动/推拉调距与缩放、全按键自定义）、CF20 3DoF 蓝牙手柄支持（内置配对、3D 模型与射线、触控板滚轮、全按键自定义）及头手交互（防抖/静置隐藏头瞄准星 + 双目裸手捏合与 21 关节骨架），支持按键自动切换交互模式；透视管线升级 8.4° 仰俯校准、AGC 曝光优化与一键切换上次背景；新增 VR 视角截图/录屏与客户端四分页重构
 - 1.5.4 桌面模式与 SteamVR 透视移植官方 GAAVST3 核心管线（Bouguet 共面立体校正消垂直视差、修正眼位会聚方向并对齐官方 +0.012 UV、官方 Gamma 1.5 色调曲线、桌面端无滞后原始头姿 + 到达节拍拟合 + 前向预测 ATW）
 - 1.5.3 桌面模式适配 6DoF 双目摄像头透视（GPU 实时鱼眼去畸变、立体校正、IPD 重投影、平滑 AGC 与 3DoF ATW；控制面板切换 + `Ctrl+Alt+P` 一键开关）；将自动重置改为「快速点头触发重置」
@@ -65,12 +66,12 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 A lightweight Windows client for Huawei VR Glass (CV10) supporting both **6DoF and 3DoF** headsets (auto-detects the 6DoF kit and seamlessly falls back to 3DoF when absent). It replaces the official PC assistant for day-to-day management and provides a standalone **desktop mode**, spatial interaction, stereo passthrough, haptic patching, driver switching, and controller pose tuning.
 
-### Highlights (v1.6.0)
+### Highlights (v1.6.1)
 
 - **6DoF & 3DoF Compatibility**: Automatically detects the 6DoF kit and seamlessly falls back to 3DoF, covering both 6DoF and 3DoF Huawei VR Glass setups.
-- **Desktop Mode**: Projects Windows multi-monitor desktops directly into the headset without launching SteamVR — head-follow or world-locked placement, adjustable curvature / distance / size / opacity, SBS & Top-Bottom 3D display, stationary anti-jitter filtering, and quick nod-to-recenter.
+- **Desktop Mode**: Projects Windows multi-monitor desktops directly into the headset without launching SteamVR — head-follow or world-locked placement, adjustable curvature / distance / size / opacity, SBS & Top-Bottom 3D display, 90Hz ATW stereo passthrough, stationary anti-jitter filtering, and quick nod-to-recenter.
 - **Spatial Interaction**: Supports **6DoF dual controllers** (3D models, grip-to-grab move/push-pull distance & scaling, full button remapping), **CF20 3DoF Bluetooth controller** (built-in Bluetooth pairing, 3D model & ray, smooth touchpad scrolling, full button remapping), and **head/hand interaction** (stabilized auto-hiding gaze reticle + optical bare-hand 21-joint skeleton & pinch), with automatic mode switching on controller button press.
-- **Passthrough & VR Mode**: Unified D3D11 GPU fisheye stereo-rectified passthrough pipeline shared across Desktop and SteamVR modes (8.4° pitch calibration, AGC exposure tuning, Gamma 1.5 tone curve, one-key toggle with previous background); one-click factory/patch driver switching, haptic modes (passthrough / translate / mute), controller pose tuning, native brightness control, VR view screenshot/recording, and coexistence with the official assistant.
+- **Passthrough & VR Mode**: Unified D3D11 GPU fisheye stereo-rectified passthrough pipeline with 2x supersampling (1280×960/eye + CAS sharpening), synchronized stereo frame capture (zero flash), aligned tone/brightness curve, and RouteClock-aligned frame timestamps; clean SteamVR shutdown without auto-restart loops, one-click factory/patch driver switching, haptic modes (passthrough / translate / mute), controller pose tuning, native brightness control, VR view screenshot/recording, and coexistence with the official assistant.
 
 ### Build & Install
 

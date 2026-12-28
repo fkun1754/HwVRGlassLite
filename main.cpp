@@ -31,7 +31,7 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.0";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.1";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -1490,10 +1490,13 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 更新日志 =================
-static const wchar_t* kClientVer = L"1.6.0";
+static const wchar_t* kClientVer = L"1.6.1";
 static const wchar_t* kChangelog =
-    L"HwVRGlassLite v1.6.0 更新日志\r\n"
+    L"HwVRGlassLite v1.6.1 更新日志\r\n"
     L"\r\n"
+    L"1.6.1  修复 VR 模式下退出 SteamVR 后反复自动重启的问题\r\n"
+    L"       VR 模式透视升级 2x 超采样（1280x960/眼 + CAS 锐化）并改用 VR6DOF 同步双目回调，彻底消除画面闪烁并同步桌面亮度与色调曲线\r\n"
+    L"       VR 透视改用 RouteClock 到达时间戳精准对齐头姿（消除果冻晃动与转头卡顿），同时恢复桌面模式独立 90Hz ATW\r\n"
     L"1.6.0  全兼容 6DoF 与 3DoF：自动检测 6DoF 套件并在无 6DoF 套件时无缝回退 3DoF\r\n"
     L"       交互全面升级：支持 6DoF 双手柄（3D 模型、握持抓取移动/调距缩放）、3DoF 蓝牙手柄 CF20（内置配对与触控板顺滑滚轮）、头手交互（头部准星防抖+静置隐藏+裸手捏合骨架）\r\n"
     L"       支持 6DoF / 3DoF 全按键自定义，按下对应手柄按键自动切换交互模式\r\n"
@@ -1889,7 +1892,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
         RECT br2 = { 18, 46, kNavWidth - 12, 66 };
-        DrawTextW(dc, L"Glass Lite v1.6.0", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, L"Glass Lite v1.6.1", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 2) 右侧内容区顶部标题栏 + 运行态胶囊
         const wchar_t* pageTitles[4] = { L"首页概览", L"桌面投屏与空间设置", L"设备与驱动管理", L"常规设置与关于" };
@@ -2265,9 +2268,12 @@ static int RunDimmer(void) {
     PFN_IFACE pIface = (PFN_IFACE)GetProcAddress(hv, "VR_GetGenericInterface");
     PFN_SHUT  pShut  = (PFN_SHUT)GetProcAddress(hv, "VR_ShutdownInternal");
     if (!pInit || !pIface) { DimLog("openvr_api 缺少导出"); return 1; }
-    // VR 可能还没起来：给 30 秒重试（仅在最终失败时落日志，避免刷屏）
+    // ★★ 防 SteamVR 关后反复重启：如果 vrserver/vrmonitor 已不在运行，绝不调用 VR_InitInternal2(Overlay)，
+    //    因为 OpenVR 的 VRApplication_Overlay 在 SteamVR 已退出时会主动重新拉起 SteamVR！
+    if (!SteamVrRunning()) { DimLog("SteamVR 未在运行，调光器直接退出"); return 0; }
     vr::EVRInitError e = vr::VRInitError_None;
-    for (int i = 0; i < 60; i++) {
+    for (int i = 0; i < 30; i++) {
+        if (!SteamVrRunning()) { DimLog("等待期间 SteamVR 已退出，调光器收工"); return 0; }
         e = vr::VRInitError_None;
         pInit(&e, vr::VRApplication_Overlay, NULL);
         if (e == vr::VRInitError_None) break;
@@ -2303,6 +2309,7 @@ static int RunDimmer(void) {
     DimLog("overlay 建好，开始跟随 steamvr/analogGain");
     DimLog("overlay 可见=%d（1=合成器认为它可见）", (int)ov->IsOverlayVisible(h));
     float lastA = -1.0f;
+    int aliveCheck = 0;
     for (;;) {
         if (sy) {
             vr::VREvent_t ev;
@@ -2314,6 +2321,12 @@ static int RunDimmer(void) {
                     return 0;
                 }
             }
+        }
+        if ((++aliveCheck % 10) == 0 && !SteamVrRunning()) {
+            DimLog("检测到 SteamVR 进程已退出，调光器收工");
+            ov->DestroyOverlay(h);
+            if (pShut) pShut();
+            return 0;
         }
         vr::EVRSettingsError se = vr::VRSettingsError_None;
         float g = st->GetFloat("steamvr", "analogGain", &se);
