@@ -1,4 +1,4 @@
-# 编译 HwVRGlassLite（MinGW-w64，静态链接）
+﻿# 编译 HwVRGlassLite（MinGW-w64，静态链接）
 $ErrorActionPreference = 'Stop'
 $gpp = if (Test-Path 'C:\mingw64\bin\g++.exe') { 'C:\mingw64\bin\g++.exe' } else { (Get-Command g++ -ErrorAction SilentlyContinue).Source }
 $windres = if (Test-Path 'C:\mingw64\bin\windres.exe') { 'C:\mingw64\bin\windres.exe' } else { (Get-Command windres -ErrorAction SilentlyContinue).Source }

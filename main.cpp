@@ -31,12 +31,13 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.1";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.2";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
 static const wchar_t* kRealName   = L"driver_huaweiVR_real.dll";
 static const wchar_t* kIniName    = L"haptic_patch.ini";
+static const wchar_t* kCamIniName = L"cam_patch.ini";
 static const wchar_t* kLogName    = L"haptic_patch.log";
 static const wchar_t* kDefaultBase= L"C:\\Program Files\\HwPCVR Assistant";
 static const wchar_t* kDefaultSv  = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR";
@@ -158,9 +159,11 @@ static std::wstring SteamVRDir() {
     return kDefaultSv;
 }
 static std::wstring PathIni() { return DriverDir() + L"\\" + kIniName; }
+static std::wstring PathCamIni() { return DriverDir() + L"\\" + kCamIniName; }
 static std::wstring PathLog() { return DriverDir() + L"\\" + kLogName; }
-static std::wstring PathProxySrc() { return ExeDir() + L"\\patch\\" + kProxyName; }
-static std::wstring PathIniSrc()   { return ExeDir() + L"\\patch\\" + kIniName; }
+static std::wstring PathProxySrc()  { return ExeDir() + L"\\patch\\" + kProxyName; }
+static std::wstring PathIniSrc()    { return ExeDir() + L"\\patch\\" + kIniName; }
+static std::wstring PathCamIniSrc() { return ExeDir() + L"\\patch\\" + kCamIniName; }
 static std::wstring OpenVrPaths() {
     wchar_t buf[MAX_PATH] = {0};
     if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, buf))) return L"";
@@ -733,6 +736,11 @@ static bool SwitchToPatch(std::wstring& msg) {
     // 3) 配置（强制启用震动翻译模式；房间设置修复与手柄姿态修正都由 compat_fixes + 渲染模型完成）
     if (FileExists(PathIniSrc())) {
         CopyTo(PathIniSrc(), PathIni());
+    }
+    if (FileExists(PathCamIniSrc())) {
+        if (CopyTo(PathCamIniSrc(), PathCamIni())) {
+            r += L"  已同步透视标定配置（cam_patch.ini）\n";
+        }
     }
     {
         std::wstring e2;
@@ -1490,10 +1498,13 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 更新日志 =================
-static const wchar_t* kClientVer = L"1.6.1";
+static const wchar_t* kClientVer = L"1.6.2";
 static const wchar_t* kChangelog =
-    L"HwVRGlassLite v1.6.1 更新日志\r\n"
+    L"HwVRGlassLite v1.6.2 更新日志\r\n"
     L"\r\n"
+    L"1.6.2  修复跨设备 VR 透视视角不平齐：驱动启动时动态读取当前头显 vrglass-handler.xml 出厂标定，切换补丁模式自动同步 cam_patch.ini 并对齐驱动缺省参数\r\n"
+    L"       优化 VR 透视曝光与高光：GPU 透视着色器加入温和的高光滚降压顶，回调 AGC 与默认亮度/Gamma，消除画面过曝死白\r\n"
+    L"       修复 SteamVR 手柄旁透视小窗口左右反转：统一相机外参为标准 OpenVR 坐标系并关闭像素镜像，主屏 RoomView 与手柄小窗方向同时与现实一致\r\n"
     L"1.6.1  修复 VR 模式下退出 SteamVR 后反复自动重启的问题\r\n"
     L"       VR 模式透视升级 2x 超采样（1280x960/眼 + CAS 锐化）并改用 VR6DOF 同步双目回调，彻底消除画面闪烁并同步桌面亮度与色调曲线\r\n"
     L"       VR 透视改用 RouteClock 到达时间戳精准对齐头姿（消除果冻晃动与转头卡顿），同时恢复桌面模式独立 90Hz ATW\r\n"
