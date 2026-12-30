@@ -1,17 +1,19 @@
 // vr_capture.h —— SteamVR 模式下通过 OpenVR IVRCompositor::GetMirrorTextureD3D11
-// 采集眼镜第一视角（支持单视角左眼 / 双视角左右并排、16:9 / 1:1 裁剪、自定义目录与画质）
+// 采集眼镜第一视角（支持单视角左眼 / 双视角左右并排、16:9 / 1:1 裁剪、自定义目录、画质与 WASAPI 音频录制）
 #pragma once
 #include <d3d11.h>
 #include <wincodec.h>
 #include <stdint.h>
 #include <string>
 #include <vector>
+#include "audio_capture.h"
 
 struct VrCapCfg {
     std::wstring outDir;   // 空则默认 <ExeDir>\Captures
     int quality    = 1;    // 0=流畅(720p/30fps), 1=高清(1080p/30fps), 2=原画(最高1440p/60fps)
     int viewMode   = 0;    // 0=单视角(左眼), 1=双视角(左右并排)
     int aspectMode = 0;    // 0=16:9(居中裁剪), 1=1:1(完整方形)
+    int audioMode  = 1;    // 0=无音频(静音), 1=仅内部音频, 2=麦克风+内部音频
 };
 
 namespace VrCap {
@@ -209,6 +211,7 @@ struct MirrorSession {
     bool ReadEyeBgra(int i, int aspectMode, uint32_t dstW, uint32_t dstH, std::vector<uint8_t>& out) {
         if (!ctx || !tex[i] || !stg[i]) return false;
         ctx->CopyResource(stg[i], tex[i]);
+        ctx->Flush();
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(ctx->Map(stg[i], 0, D3D11_MAP_READ, 0, &map))) return false;
 
@@ -300,6 +303,20 @@ static bool SaveBgraPng(const std::vector<uint8_t>& buf, uint32_t w, uint32_t h,
     return ok;
 }
 
+static bool HasVisiblePixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+    if (bgra.size() < (size_t)w * h * 4 || w == 0 || h == 0) return false;
+    uint32_t stepY = (h >= 32) ? (h / 32) : 1;
+    uint32_t stepX = (w >= 32) ? (w / 32) : 1;
+    for (uint32_t y = 0; y < h; y += stepY) {
+        const uint8_t* row = bgra.data() + (size_t)y * w * 4;
+        for (uint32_t x = 0; x < w; x += stepX) {
+            const uint8_t* p = row + (size_t)x * 4;
+            if (p[0] > 2 || p[1] > 2 || p[2] > 2) return true;
+        }
+    }
+    return false;
+}
+
 static bool TakeScreenshot(const VrCapCfg& cfg, std::wstring& outPath, std::wstring& errMsg) {
     EnsureCs();
     MirrorSession s;
@@ -310,9 +327,24 @@ static bool TakeScreenshot(const VrCapCfg& cfg, std::wstring& outPath, std::wstr
     CalcTargetEyeSize(s.texW[0], s.texH[0], cfg.aspectMode, cfg.quality, false, &eyeW, &eyeH);
     std::vector<uint8_t> left, right, finalBuf;
     uint32_t outW = eyeW, outH = eyeH;
-    bool ok = s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left);
+
+    // SteamVR 首次 GetMirrorTextureD3D11 分配的镜像纹理初始为全黑，需等待合成器刷新至少 1~2 帧
+    Sleep(45);
+    bool ok = false;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        ok = s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left);
+        if (ok && HasVisiblePixels(left, eyeW, eyeH)) {
+            if (dual) {
+                ok = s.ReadEyeBgra(1, cfg.aspectMode, eyeW, eyeH, right);
+                if (ok && HasVisiblePixels(right, eyeW, eyeH)) break;
+            } else {
+                break;
+            }
+        }
+        Sleep(25);
+    }
     if (ok && dual) {
-        ok = s.ReadEyeBgra(1, cfg.aspectMode, eyeW, eyeH, right);
+        if (right.empty()) ok = s.ReadEyeBgra(1, cfg.aspectMode, eyeW, eyeH, right);
         if (ok) {
             finalBuf = StitchSbs(left, right, eyeW, eyeH);
             outW = eyeW * 2;
@@ -385,11 +417,23 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     }
     SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);
 
-    wchar_t cmd[1280];
-    swprintf(cmd, 1280,
-             L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
-             L"-c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p \"%ls\"",
-             ff.c_str(), recW, recH, fps, crf, outMp4.c_str());
+    HwAudioCap::AudioPipeRecorder audioRec;
+    bool useAudio = (cfg.audioMode > 0) && audioRec.Start(cfg.audioMode);
+
+    wchar_t cmd[1600];
+    if (useAudio) {
+        swprintf(cmd, 1600,
+                 L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                 L"-f s16le -ar 48000 -ac 2 -i \"%ls\" "
+                 L"-map 0:v:0 -map 1:a:0 -c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p "
+                 L"-c:a aac -b:a 192k -shortest \"%ls\"",
+                 ff.c_str(), recW, recH, fps, audioRec.pipeName.c_str(), crf, outMp4.c_str());
+    } else {
+        swprintf(cmd, 1600,
+                 L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                 L"-c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p \"%ls\"",
+                 ff.c_str(), recW, recH, fps, crf, outMp4.c_str());
+    }
 
     STARTUPINFOW si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -402,6 +446,7 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     CloseHandle(hRead);
     if (!ok) {
         CloseHandle(hWrite);
+        audioRec.Stop();
         EnterCriticalSection(&g_cs); g_lastErr = L"启动 ffmpeg 录屏失败"; LeaveCriticalSection(&g_cs);
         s.Close();
         InterlockedExchange(&g_recording, 0);
@@ -415,12 +460,19 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     g_lastErr.clear();
     LeaveCriticalSection(&g_cs);
 
+    // 等待镜像纹理首帧渲染完成，避免开头出现黑帧
+    std::vector<uint8_t> left, right, frame;
+    Sleep(40);
+    for (int w = 0; w < 12 && !InterlockedCompareExchange(&g_stopReq, 0, 0); w++) {
+        if (s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left) && HasVisiblePixels(left, eyeW, eyeH)) break;
+        Sleep(25);
+    }
+
     LARGE_INTEGER freq, tNext;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tNext);
     LONGLONG step = freq.QuadPart / fps;
 
-    std::vector<uint8_t> left, right, frame;
     while (!InterlockedCompareExchange(&g_stopReq, 0, 0)) {
         bool got = s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left);
         if (got && dual) {
@@ -449,6 +501,7 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     }
 
     CloseHandle(hWrite);
+    audioRec.Stop();
     WaitForSingleObject(pi.hProcess, 5000);
     CloseHandle(pi.hProcess);
     s.Close();

@@ -387,7 +387,7 @@ void DmSettingsDefault(DmSettings* s) {
     s->srgb = 0;
     s->capFpsLimit = 0;
     s->verboseLog = 0;
-    s->dumpFrame = 20;
+    s->dumpFrame = 0;
     s->outputEnabled = 1;
     s->vsync = 1;
     s->exclusive = 1;

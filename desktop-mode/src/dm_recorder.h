@@ -9,12 +9,14 @@
 #include <vector>
 #include <deque>
 #include "dm_log.h"
+#include "audio_capture.h"
 
 struct DmCaptureConfig {
     std::wstring outDir;   // 空则默认 <HwVRGlassLite>\Captures
     int quality    = 1;    // 0=流畅(720p/30fps), 1=高清(1080p/30fps), 2=原画(高码率/45fps)
     int viewMode   = 0;    // 0=单视角(左眼), 1=双视角(左右并排)
     int aspectMode = 0;    // 0=16:9(居中裁剪), 1=1:1(完整方形)
+    int audioMode  = 1;    // 0=无音频(静音), 1=仅内部音频, 2=麦克风+内部音频
 };
 
 struct DmRecorder {
@@ -37,8 +39,10 @@ struct DmRecorder {
     bool leftCacheValid = false;
     bool pendingShot = false;
     bool pendingRecFrame = false;
+    int shotBlackRetries = 0;
 
     // 异步录制线程 + 管道
+    HwAudioCap::AudioPipeRecorder audioRec;
     HANDLE hProc = NULL;
     HANDLE hPipeWrite = NULL;
     HANDLE hThread = NULL;
@@ -144,11 +148,26 @@ struct DmRecorder {
         return true;
     }
 
+    static bool HasVisiblePixels(const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
+        if (w == 0 || h == 0) return false;
+        const size_t need = (size_t)w * (size_t)h * 4;
+        if (bgra.size() < need) return false;
+        for (uint32_t y = 0; y < h; y += 16) {
+            const uint8_t* row = bgra.data() + (size_t)y * w * 4;
+            for (uint32_t x = 0; x < w; x += 16) {
+                const uint8_t* p = row + (size_t)x * 4;
+                if (p[0] > 2 || p[1] > 2 || p[2] > 2) return true;
+            }
+        }
+        return false;
+    }
+
     // 读取当前眼纹理，按 aspectMode 居中裁剪并缩放到 (dstW, dstH) BGRA
     bool ReadEyeCropped(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* eyeTex,
                         int aspectMode, uint32_t dstW, uint32_t dstH, std::vector<uint8_t>& dst) {
         if (!dev || !ctx || !eyeTex) return false;
         if (!EnsureStaging(dev, eyeTex)) return false;
+        ctx->Flush();
         ctx->CopyResource(stg, eyeTex);
         D3D11_MAPPED_SUBRESOURCE map{};
         if (FAILED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &map))) return false;
@@ -303,11 +322,22 @@ struct DmRecorder {
         }
         SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);
 
-        wchar_t cmd[1280];
-        swprintf(cmd, 1280,
-                 L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
-                 L"-c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p \"%ls\"",
-                 ff.c_str(), recW, recH, recFps, crf, outMp4.c_str());
+        bool useAudio = (cfg.audioMode > 0) && audioRec.Start(cfg.audioMode);
+
+        wchar_t cmd[1600];
+        if (useAudio) {
+            swprintf(cmd, 1600,
+                     L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                     L"-f s16le -ar 48000 -ac 2 -i \"%ls\" "
+                     L"-map 0:v:0 -map 1:a:0 -c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p "
+                     L"-c:a aac -b:a 192k -shortest \"%ls\"",
+                     ff.c_str(), recW, recH, recFps, audioRec.pipeName.c_str(), crf, outMp4.c_str());
+        } else {
+            swprintf(cmd, 1600,
+                     L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                     L"-c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p \"%ls\"",
+                     ff.c_str(), recW, recH, recFps, crf, outMp4.c_str());
+        }
 
         STARTUPINFOW si{}; si.cb = sizeof(si);
         si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -320,6 +350,7 @@ struct DmRecorder {
         CloseHandle(hRead);
         if (!ok) {
             CloseHandle(hWrite);
+            audioRec.Stop();
             if (errMsg) *errMsg = L"启动 ffmpeg 录屏进程失败";
             DmLog("录屏启动失败：CreateProcessW err=%lu", (unsigned long)GetLastError());
             return false;
@@ -335,8 +366,8 @@ struct DmRecorder {
         if (!hEvt) hEvt = CreateEventW(NULL, FALSE, FALSE, NULL);
         hThread = CreateThread(NULL, 0, WriterThread, this, 0, NULL);
         recording = true;
-        DmLog("眼镜视角录屏已开始：%S (%ux%u @ %dfps, crf=%d, view=%d, aspect=%d)",
-              outMp4.c_str(), recW, recH, recFps, crf, cfg.viewMode, cfg.aspectMode);
+        DmLog("眼镜视角录屏已开始：%S (%ux%u @ %dfps, crf=%d, view=%d, aspect=%d, audio=%d)",
+              outMp4.c_str(), recW, recH, recFps, crf, cfg.viewMode, cfg.aspectMode, useAudio ? cfg.audioMode : 0);
         return true;
     }
 
@@ -352,29 +383,54 @@ struct DmRecorder {
             uint32_t sw = 0, sh = 0;
             CalcTargetEyeSize(td.Width, td.Height, cfg.aspectMode, cfg.quality, false, &sw, &sh);
             if (cfg.viewMode == 0) {
-                *ioShotReq = false;
                 std::vector<uint8_t> buf;
                 if (ReadEyeCropped(dev, ctx, eyeTex, cfg.aspectMode, sw, sh, buf)) {
-                    bool ok = SaveBgraPng(buf, sw, sh, exeDir, outShotPath);
-                    if (outShotDone) *outShotDone = ok;
+                    if (!HasVisiblePixels(buf, sw, sh) && shotBlackRetries < 12) {
+                        shotBlackRetries++;
+                        *ioShotReq = true;
+                    } else {
+                        shotBlackRetries = 0;
+                        *ioShotReq = false;
+                        bool ok = SaveBgraPng(buf, sw, sh, exeDir, outShotPath);
+                        if (outShotDone) *outShotDone = ok;
+                    }
+                } else {
+                    shotBlackRetries = 0;
+                    *ioShotReq = false;
                 }
             } else {
                 // 双视角：先采左眼，等 e==1 采右眼拼接
                 if (ReadEyeCropped(dev, ctx, eyeTex, cfg.aspectMode, sw, sh, leftCache)) {
-                    leftCacheW = sw; leftCacheH = sh;
-                    pendingShot = true;
+                    if (!HasVisiblePixels(leftCache, sw, sh) && shotBlackRetries < 12) {
+                        shotBlackRetries++;
+                        *ioShotReq = true;
+                        pendingShot = false;
+                    } else {
+                        leftCacheW = sw; leftCacheH = sh;
+                        pendingShot = true;
+                    }
                 } else {
+                    shotBlackRetries = 0;
                     *ioShotReq = false;
                 }
             }
         } else if (e == 1 && pendingShot) {
             pendingShot = false;
-            if (ioShotReq) *ioShotReq = false;
             std::vector<uint8_t> rightBuf;
             if (ReadEyeCropped(dev, ctx, eyeTex, cfg.aspectMode, leftCacheW, leftCacheH, rightBuf)) {
                 auto sbs = StitchSideBySide(leftCache, rightBuf, leftCacheW, leftCacheH);
-                bool ok = SaveBgraPng(sbs, leftCacheW * 2, leftCacheH, exeDir, outShotPath);
-                if (outShotDone) *outShotDone = ok;
+                if (!HasVisiblePixels(sbs, leftCacheW * 2, leftCacheH) && shotBlackRetries < 12) {
+                    shotBlackRetries++;
+                    if (ioShotReq) *ioShotReq = true;
+                } else {
+                    shotBlackRetries = 0;
+                    if (ioShotReq) *ioShotReq = false;
+                    bool ok = SaveBgraPng(sbs, leftCacheW * 2, leftCacheH, exeDir, outShotPath);
+                    if (outShotDone) *outShotDone = ok;
+                }
+            } else {
+                shotBlackRetries = 0;
+                if (ioShotReq) *ioShotReq = false;
             }
         }
 
@@ -425,6 +481,7 @@ struct DmRecorder {
         if (hEvt) SetEvent(hEvt);
         if (hThread) { WaitForSingleObject(hThread, 4000); CloseHandle(hThread); hThread = NULL; }
         if (hPipeWrite) { CloseHandle(hPipeWrite); hPipeWrite = NULL; }
+        audioRec.Stop();
         if (hProc) { WaitForSingleObject(hProc, 5000); CloseHandle(hProc); hProc = NULL; }
         EnterCriticalSection(&cs);
         queue.clear();

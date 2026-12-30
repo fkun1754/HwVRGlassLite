@@ -37,9 +37,8 @@ static void HvSwitchLog(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------- 找眼镜屏
-// 返回当前"已挂到桌面"的 3200x1600 显示器设备名（如 \\.\DISPLAY2）
+// 返回当前"已挂到桌面"的眼镜显示器设备名（如 \\.\DISPLAY2），兼容横/竖屏与 EDID 名称识别
 static bool HvFindGlassesDisplay(std::wstring* devOut = NULL, int* wOut = NULL, int* hOut = NULL) {
-    bool found = false;
     DISPLAY_DEVICEW dd; ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
     for (int i = 0; EnumDisplayDevicesW(NULL, i, &dd, 0); i++) {
         DISPLAY_DEVICEW mon; ZeroMemory(&mon, sizeof(mon)); mon.cb = sizeof(mon);
@@ -47,8 +46,14 @@ static bool HvFindGlassesDisplay(std::wstring* devOut = NULL, int* wOut = NULL, 
             if (!(mon.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
             DEVMODEW dm; ZeroMemory(&dm, sizeof(dm)); dm.dmSize = sizeof(dm);
             if (!EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) continue;
-            if (dm.dmPelsWidth == 3200 && dm.dmPelsHeight == 1600) {
-                found = true;
+            const bool isRes = (dm.dmPelsWidth == 3200 && dm.dmPelsHeight == 1600) ||
+                               (dm.dmPelsWidth == 1600 && dm.dmPelsHeight == 3200);
+            std::wstring devId = mon.DeviceID;
+            for (size_t k = 0; k < devId.size(); ++k) devId[k] = (wchar_t)towupper(devId[k]);
+            const bool isHw = (devId.find(L"HWV") != std::wstring::npos ||
+                               devId.find(L"HUAWEI") != std::wstring::npos ||
+                               devId.find(L"AV03") != std::wstring::npos);
+            if (isRes || isHw) {
                 if (devOut) *devOut = dd.DeviceName;
                 if (wOut) *wOut = (int)dm.dmPelsWidth;
                 if (hOut) *hOut = (int)dm.dmPelsHeight;
@@ -57,7 +62,52 @@ static bool HvFindGlassesDisplay(std::wstring* devOut = NULL, int* wOut = NULL, 
         }
         ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
     }
-    return found;
+    return false;
+}
+
+// ---------------------------------------------------------------- Windows CCD：通用激活未启用的眼镜屏（兼容 N/A/I 卡）
+static bool HvEnableGlassesDisplayCcd() {
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0)
+        return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, &paths[0], &numModes, &modes[0], NULL) != ERROR_SUCCESS)
+        return false;
+
+    bool changed = false;
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        if (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) continue;
+        if (!paths[i].targetInfo.targetAvailable) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tname{};
+        tname.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tname.header.size = sizeof(tname);
+        tname.header.adapterId = paths[i].targetInfo.adapterId;
+        tname.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tname.header) != ERROR_SUCCESS) continue;
+        std::wstring s = tname.monitorFriendlyDeviceName;
+        s += L" ";
+        s += tname.monitorDevicePath;
+        for (size_t k = 0; k < s.size(); ++k) s[k] = (wchar_t)towupper(s[k]);
+        if (s.find(L"HWV") != std::wstring::npos ||
+            s.find(L"HUAWEI") != std::wstring::npos ||
+            s.find(L"AV03") != std::wstring::npos) {
+            paths[i].flags |= DISPLAYCONFIG_PATH_ACTIVE;
+            paths[i].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            paths[i].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            changed = true;
+            HvSwitchLog("CCD: 发现未激活的眼镜屏 (%ls)，尝试 SetDisplayConfig 启用", tname.monitorFriendlyDeviceName);
+            break;
+        }
+    }
+    if (!changed) return false;
+    LONG rc = SetDisplayConfig(numPaths, &paths[0], 0, NULL,
+                               SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+    if (rc != ERROR_SUCCESS) {
+        rc = SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES);
+    }
+    HvSwitchLog("CCD: SetDisplayConfig rc=%ld", rc);
+    return (rc == ERROR_SUCCESS);
 }
 
 // ---------------------------------------------------------------- NVAPI：关掉直连模式（复刻官方）
@@ -155,7 +205,7 @@ static void HvStopSteamVrFully() {
 }
 
 // ---------------------------------------------------------------- 主流程：确保眼镜屏回到桌面
-// 顺序：先等 SteamVR 真退出 → NVAPI 关直连（最多 2 次）→ 可选软重插 → 再等
+// 顺序：先等 SteamVR 真退出 → 若为 N 卡调 NVAPI 关直连 → 通用 Windows CCD 启用眼镜屏 → 可选软重插
 static bool HvEnsureGlassesDisplay(std::wstring& note) {
     // 0) 先判断当前显示模式：眼镜屏已经在 Windows 桌面里（扩展模式）就直接用，什么都不切
     {
@@ -171,13 +221,18 @@ static bool HvEnsureGlassesDisplay(std::wstring& note) {
     if (HvFindGlassesDisplay()) return true;
     Sleep(600);
 
-    // 2) NVAPI 关直连模式（官方同款），最多两次
+    // 2) 若系统存在 NVIDIA 驱动，调 NVAPI 关直连模式（非 N 卡返回 -1000 时立即跳过，不空等 10 秒）
+    bool hasNvapi = true;
     for (int attempt = 0; attempt < 2; attempt++) {
-        HvNvapiDisableDirectMode();
+        int r = HvNvapiDisableDirectMode();
+        if (r == -1000) {
+            hasNvapi = false;
+            HvSwitchLog("未检测到 nvapi64.dll（非 NVIDIA 显卡），跳过 NVAPI 直连释放");
+            break;
+        }
         for (int i = 0; i < 10; i++) {              // 每次最多等 5 秒
             Sleep(500);
             if (HvFindGlassesDisplay()) {
-                // 再盯 1.2 秒：SteamVR 要是又爬起来把屏抢走，重新来一轮
                 Sleep(1200);
                 if (HvFindGlassesDisplay()) {
                     HvSwitchLog("眼镜屏已出现（NVAPI 第 %d 次后）", attempt + 1);
@@ -189,10 +244,21 @@ static bool HvEnsureGlassesDisplay(std::wstring& note) {
         }
     }
 
+    // 2.5) 通用 Windows CCD：激活已接入但处于未启用/分离状态的眼镜屏（兼容 AMD / Intel / NVIDIA）
+    if (HvEnableGlassesDisplayCcd()) {
+        for (int i = 0; i < 8; i++) {
+            Sleep(400);
+            if (HvFindGlassesDisplay()) {
+                HvSwitchLog("眼镜屏已出现（Windows CCD SetDisplayConfig 激活成功）");
+                return true;
+            }
+        }
+    }
+
     // 3) 兜底：软重插（默认关闭，ini [display] replug_fallback=1 时启用）
     int replug = (int)GetPrivateProfileIntW(L"display", L"replug_fallback", 0, ClientIni().c_str());
     if (replug) {
-        HvSwitchLog("NVAPI 未成功，尝试软重插眼镜 USB");
+        HvSwitchLog("尝试软重插眼镜 USB");
         HvRestartGlassesUsb(note);
         for (int i = 0; i < 24; i++) {              // 最多等 12 秒
             Sleep(500);
@@ -200,8 +266,13 @@ static bool HvEnsureGlassesDisplay(std::wstring& note) {
         }
     }
 
-    note += L"眼镜屏没有回到桌面（NVIDIA 直连模式没有释放）。";
-    if (!replug) note += L"\n已尝试：关闭 SteamVR + 调 NVAPI 释放直连模式。";
+    if (hasNvapi) {
+        note += L"眼镜屏没有回到桌面（可能仍处于直连模式或未启用）。";
+        if (!replug) note += L"\n已尝试：关闭 SteamVR + NVAPI 释放直连 + Windows 显示激活。";
+    } else {
+        note += L"未检测到已启用的眼镜屏（3200×1600 / HWV）。";
+        note += L"\n请确认眼镜已通过支持 DP 视频输出的 Type-C/DP 口连接，并在 Windows 显示设置中设为「扩展这些显示器」。";
+    }
     HvSwitchLog("失败：眼镜屏始终未出现");
     return false;
 }

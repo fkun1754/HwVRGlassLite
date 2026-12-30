@@ -4,7 +4,11 @@
 #pragma once
 #include <math.h>
 #include <string.h>
+#if defined(DM_USE_OPENVR_DRIVER_H)
+#include "openvr_driver.h"
+#else
 #include "openvr.h"
+#endif
 
 struct Vec3 {
     float x, y, z;

@@ -98,14 +98,60 @@ void DmHud::Ensure(ID3D11Device* dev) {
 void DmHud::Rebuild(ID3D11Device* dev, ID3D11DeviceContext* ctx, const DmHudData& d, int fontPxIn) {
     Ensure(dev);
     if (!tex) return;
+
+    // 仅当展示内容或字号变化时重绘并上传纹理，避免无变化帧白做 GDI 与 GPU 上传
+    std::wstring sig;
+    sig.reserve(512);
+    wchar_t hdr[64];
+    swprintf(hdr, 64, L"%d|%d|%d|%u|%u|", d.showPanel ? 1 : 0, d.showKeys ? 1 : 0, fontPxIn, w, h);
+    sig += hdr;
+    for (size_t i = 0; i < d.panel.size(); i++) { sig += d.panel[i]; sig += L'\n'; }
+    sig += L'\x1f';
+    for (size_t i = 0; i < d.keys.size(); i++) { sig += d.keys[i]; sig += L'\n'; }
+    if (srv && sig == lastSig) return;
+
     fontPx = fontPxIn;
 
+    // 复用持久 GDI DIBSection / DC / HFONT，仅在尺寸或字号变化时重建
+    if (!gdiColorDC || !gdiMaskDC || !gdiColorBmp || !gdiMaskBmp || gdiW != (int)w || gdiH != (int)h) {
+        if (gdiColorDC) { SelectObject(gdiColorDC, gdiOldColor); DeleteDC(gdiColorDC); gdiColorDC = NULL; }
+        if (gdiMaskDC)  { SelectObject(gdiMaskDC, gdiOldMask);   DeleteDC(gdiMaskDC);  gdiMaskDC  = NULL; }
+        if (gdiColorBmp) { DeleteObject(gdiColorBmp); gdiColorBmp = NULL; }
+        if (gdiMaskBmp)  { DeleteObject(gdiMaskBmp);  gdiMaskBmp  = NULL; }
+        gdiColorPtr = gdiMaskPtr = NULL;
+        gdiW = (int)w; gdiH = (int)h;
+        HDC screen = GetDC(NULL);
+        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = gdiW;
+        bi.bmiHeader.biHeight = -gdiH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        gdiColorBmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &gdiColorPtr, NULL, 0);
+        gdiMaskBmp  = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &gdiMaskPtr,  NULL, 0);
+        gdiColorDC = CreateCompatibleDC(screen);
+        gdiMaskDC  = CreateCompatibleDC(screen);
+        if (gdiColorDC && gdiColorBmp) gdiOldColor = SelectObject(gdiColorDC, gdiColorBmp);
+        if (gdiMaskDC  && gdiMaskBmp)  gdiOldMask  = SelectObject(gdiMaskDC,  gdiMaskBmp);
+        ReleaseDC(NULL, screen);
+        if (!gdiColorBmp || !gdiMaskBmp || !gdiColorDC || !gdiMaskDC || !gdiColorPtr || !gdiMaskPtr) return;
+    }
+    if (!gdiFont || !gdiFontTitle || gdiFontPx != fontPx) {
+        if (gdiFont) { DeleteObject(gdiFont); gdiFont = NULL; }
+        if (gdiFontTitle) { DeleteObject(gdiFontTitle); gdiFontTitle = NULL; }
+        gdiFont = MakeFont(fontPx);
+        gdiFontTitle = MakeFont(fontPx + 2);
+        gdiFontPx = fontPx;
+    }
+
     GdiCtx g;
-    if (!g.Create((int)w, (int)h)) { g.Destroy(); return; }
+    g.colorDC = gdiColorDC; g.maskDC = gdiMaskDC;
+    g.colorBmp = gdiColorBmp; g.maskBmp = gdiMaskBmp;
+    g.colorPtr = gdiColorPtr; g.maskPtr = gdiMaskPtr;
+    g.w = gdiW; g.h = gdiH;
     g.Clear(0x000000, 0);
 
-    HFONT f = MakeFont(fontPx);
-    HFONT fTitle = MakeFont(fontPx + 2);
     const unsigned kBox = 0x1A1F2A;        // 面板底色（半透明不遮挡桌面）
     const unsigned kBoxMask = 105;
     const unsigned kText = 0xE8EEF7;
@@ -115,36 +161,44 @@ void DmHud::Rebuild(ID3D11Device* dev, ID3D11DeviceContext* ctx, const DmHudData
     int halfW = (int)w / 2;
     if (d.showPanel) {
         g.FillBox(6, 6, halfW - 10, (int)h - 12, kBox, kBoxMask);
-        g.Text(20, 12, L"监控面板", kTitle, fTitle, halfW - 40);
+        g.Text(20, 12, L"监控面板", kTitle, gdiFontTitle, halfW - 40);
         int y = 12 + fontPx + 10;
         for (auto& s : d.panel) {
             if (y > (int)h - fontPx - 16) break;
-            g.Text(20, y, s.c_str(), kText, f, halfW - 40);
+            g.Text(20, y, s.c_str(), kText, gdiFont, halfW - 40);
             y += fontPx + 8;
         }
     }
     if (d.showKeys) {
         g.FillBox(halfW + 4, 6, halfW - 10, (int)h - 12, kBox, kBoxMask);
-        g.Text(halfW + 18, 12, L"快捷键", kTitle, fTitle, halfW - 40);
+        g.Text(halfW + 18, 12, L"快捷键", kTitle, gdiFontTitle, halfW - 40);
         int y = 12 + fontPx + 10;
         for (auto& s : d.keys) {
             if (y > (int)h - fontPx - 16) break;
-            g.Text(halfW + 18, y, s.c_str(), kTextDim, f, halfW - 36);
+            g.Text(halfW + 18, y, s.c_str(), kTextDim, gdiFont, halfW - 36);
             y += fontPx + 6;
         }
     }
     Combine(g, &pixels);
-    g.Destroy();
-    DeleteObject(f);
-    DeleteObject(fTitle);
 
     D3D11_BOX box;
     box.left = 0; box.top = 0; box.front = 0;
     box.right = w; box.bottom = h; box.back = 1;
     ctx->UpdateSubresource(tex, 0, &box, pixels.data(), w * 4, 0);
+    lastSig = sig;
 }
 
 void DmHud::Destroy() {
+    if (gdiColorDC) { SelectObject(gdiColorDC, gdiOldColor); DeleteDC(gdiColorDC); gdiColorDC = NULL; }
+    if (gdiMaskDC)  { SelectObject(gdiMaskDC, gdiOldMask);   DeleteDC(gdiMaskDC);  gdiMaskDC  = NULL; }
+    if (gdiColorBmp) { DeleteObject(gdiColorBmp); gdiColorBmp = NULL; }
+    if (gdiMaskBmp)  { DeleteObject(gdiMaskBmp);  gdiMaskBmp  = NULL; }
+    if (gdiFont) { DeleteObject(gdiFont); gdiFont = NULL; }
+    if (gdiFontTitle) { DeleteObject(gdiFontTitle); gdiFontTitle = NULL; }
+    gdiOldColor = gdiOldMask = NULL;
+    gdiColorPtr = gdiMaskPtr = NULL;
+    gdiW = gdiH = gdiFontPx = 0;
+    lastSig.clear();
     if (srv) { srv->Release(); srv = NULL; }
     if (tex) { tex->Release(); tex = NULL; }
 }

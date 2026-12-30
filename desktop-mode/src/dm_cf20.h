@@ -84,6 +84,18 @@ public:
     std::string ConnectedMac() const;
     uint8_t     Battery() const;
 
+    // 读取最近一帧 CF20 原始按键位与触摸板坐标（供 SteamVR 虚拟 Vive Wand 使用）
+    bool GetRawTouchAndButtons(uint8_t* outButtons, uint8_t* outTx, uint8_t* outTy, bool* outTouching) const {
+        EnterCriticalSection(&cs_);
+        bool ok = (raw_.lastPktMs != 0 && (GetTickCount64() - raw_.lastPktMs) < 3000);
+        if (outButtons)  *outButtons  = raw_.rawButtons;
+        if (outTx)       *outTx       = raw_.touchX;
+        if (outTy)       *outTy       = raw_.touchY;
+        if (outTouching) *outTouching = raw_.touching;
+        LeaveCriticalSection(&cs_);
+        return ok;
+    }
+
 private:
     struct RawState {
         Quat     rawQuat;             // CF20 原始四元数（已归一化）
@@ -121,6 +133,8 @@ private:
     bool                     prevTouching_   = false;
     float                    prevTouchY_     = 0.0f;
     float                    smoothScrollY_  = 0.0f;
+    uint32_t                 prevPktCount_   = 0;
+    int                      noMovePkts_     = 0;
 
     static DWORD WINAPI ThreadEntry(LPVOID param);
     void ThreadMain();

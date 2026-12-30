@@ -1380,28 +1380,46 @@ bool DmCf20::Poll(const DmHeadPose& head,
     const Vec3 worldPos = head.pos + XformDir(mHeadYaw, elbowOffset);
 
     float jx = 0.0f, jy = 0.0f;
+    const bool newPkt = (st.pktCount != prevPktCount_);
+    prevPktCount_ = st.pktCount;
     if (st.touching) {
         jx = Clampf(((float)st.touchX - 132.0f) / 122.0f, -1.0f, 1.0f);
         float curY = (float)st.touchY;
         if (prevTouching_) {
-            // 触摸轮盘改为相对滑动增量滚轮（静置按住不抖动、不狂发滚轮事件，滑动丝滑跟手）
-            float dy = prevTouchY_ - curY; // 向上滑 (touchY 变小) -> 向上滚
-            if (fabsf(dy) > 1.2f && fabsf(dy) < 90.0f) {
-                smoothScrollY_ = smoothScrollY_ * 0.55f + Clampf(dy * 0.085f, -1.0f, 1.0f) * 0.45f;
+            // 仅在收到新 BLE 包时计算相对滑动增量；允许 1~2 包零位移平滑过渡，避免匀速滑动时骤停卡顿
+            if (newPkt) {
+                float dy = prevTouchY_ - curY; // 向上滑 (touchY 变小) -> 向上滚
+                if (fabsf(dy) > 0.35f && fabsf(dy) < 120.0f) {
+                    noMovePkts_ = 0;
+                    smoothScrollY_ = smoothScrollY_ * 0.35f + Clampf(dy * 0.50f, -1.0f, 1.0f) * 0.65f;
+                } else {
+                    noMovePkts_++;
+                    smoothScrollY_ *= (noMovePkts_ <= 2) ? 0.94f : 0.72f;
+                }
+                prevTouchY_ = curY;
             } else {
-                smoothScrollY_ *= 0.70f;
+                smoothScrollY_ *= 0.985f;
             }
         } else {
             smoothScrollY_ = 0.0f;
+            noMovePkts_ = 0;
+            prevTouchY_ = curY;
         }
-        prevTouchY_ = curY;
         prevTouching_ = true;
-        if (fabsf(smoothScrollY_) > 0.06f) jy = smoothScrollY_;
+        if (fabsf(smoothScrollY_) > 0.03f) {
+            // 抬升有效输出以越过 dm_hand.cpp 的 0.15 摇杆死区，同时保持按住不动时不抖动
+            const float sgn = (smoothScrollY_ >= 0.0f) ? 1.0f : -1.0f;
+            jy = sgn * Clampf(0.24f + 0.76f * fabsf(smoothScrollY_), 0.0f, 1.0f);
+        }
     } else {
         prevTouching_ = false;
-        smoothScrollY_ *= 0.65f;
-        if (fabsf(smoothScrollY_) < 0.04f) smoothScrollY_ = 0.0f;
-        jy = smoothScrollY_;
+        noMovePkts_ = 0;
+        smoothScrollY_ *= 0.84f;
+        if (fabsf(smoothScrollY_) < 0.03f) smoothScrollY_ = 0.0f;
+        if (smoothScrollY_ != 0.0f) {
+            const float sgn = (smoothScrollY_ >= 0.0f) ? 1.0f : -1.0f;
+            jy = sgn * Clampf(0.24f + 0.76f * fabsf(smoothScrollY_), 0.0f, 1.0f);
+        }
     }
 
     uint32_t normBtn = 0;

@@ -32,6 +32,8 @@ private:
 
     std::vector<DmVert> mesh6Dof_[2];
     ID3D11ShaderResourceView* tex6Dof_[2] = { NULL, NULL };
+    std::vector<DmVert> mesh3Dof_;
+    ID3D11ShaderResourceView* tex3Dof_ = NULL;
     std::vector<MeshPart> wand3Dof_;
 
     // 自带按需创建的深度缓冲（DmGfx 默认无 DSV），保证手柄本体与追踪环自遮挡正确
@@ -41,6 +43,14 @@ private:
     mutable uint32_t depthH_ = 0;
     ID3D11DepthStencilState* dssDepth_ = NULL;
     mutable std::vector<DmVert> scratch_;
+    mutable const DmVert* lastSrcPtr_ = NULL;
+    mutable size_t lastSrcCount_ = 0;
+    mutable Vec3 lastPos_{};
+    mutable Quat lastRot_{};
+    mutable bool cacheValid_ = false;
+    mutable ID3D11RenderTargetView* lastRtvPtr_ = NULL;
+    mutable uint32_t lastRtvW_ = 0;
+    mutable uint32_t lastRtvH_ = 0;
 
     bool EnsureDepthTarget(DmGfx* gfx, uint32_t w, uint32_t h) const;
     void BuildWand3DofMesh();

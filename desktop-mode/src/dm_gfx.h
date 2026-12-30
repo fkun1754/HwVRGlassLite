@@ -44,6 +44,7 @@ struct DmGfx {
     ID3D11Buffer*       cbPass = NULL;
     ID3D11Buffer*       vb = NULL;
     ID3D11SamplerState* sampLinear = NULL;
+    ID3D11SamplerState* sampAniso = NULL;
     ID3D11SamplerState* sampPoint = NULL;
     ID3D11BlendState*   blendAlpha = NULL;
     ID3D11BlendState*   blendOpaque = NULL;

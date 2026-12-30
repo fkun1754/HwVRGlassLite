@@ -314,6 +314,32 @@ bool DmCtrlMesh::Init(DmGfx* gfx, const std::wstring& exeDir) {
               (unsigned)(mesh6Dof_[h].size() / 3u));
     }
 
+    // 加载 3DoF CF20 实模（ctrl_3dof.bin + ctrl_3dof.png），缺失时自动回退程序化小长条
+    {
+        std::wstring foundDir;
+        for (int c = 0; c < 3; ++c) {
+            if (FileExistsW(candidates[c] + L"\\ctrl_3dof.bin")) {
+                foundDir = candidates[c];
+                break;
+            }
+        }
+        if (!foundDir.empty()) {
+            std::wstring binPath = foundDir + L"\\ctrl_3dof.bin";
+            std::wstring texPath = foundDir + L"\\ctrl_3dof.png";
+            if (LoadMeshBin(binPath, &mesh3Dof_)) {
+                std::string texErr;
+                tex3Dof_ = gfx->TexFromFileWic(texPath, &texErr);
+                if (!tex3Dof_) {
+                    DmLog("DmCtrlMesh: 加载 3DoF 贴图失败: %s，回退程序化网格", texErr.c_str());
+                    mesh3Dof_.clear();
+                } else {
+                    DmLog("DmCtrlMesh: 已加载 3DoF 手柄实模 (%u verts / %u tris)",
+                          (unsigned)mesh3Dof_.size(), (unsigned)(mesh3Dof_.size() / 3u));
+                }
+            }
+        }
+    }
+
     return true;
 }
 
@@ -326,8 +352,20 @@ void DmCtrlMesh::Destroy(DmGfx* gfx) {
             tex6Dof_[h] = NULL;
         }
     }
+    mesh3Dof_.clear();
+    if (tex3Dof_) {
+        if (gfx) gfx->ReleaseSrv(tex3Dof_);
+        else tex3Dof_->Release();
+        tex3Dof_ = NULL;
+    }
     wand3Dof_.clear();
     scratch_.clear();
+    cacheValid_ = false;
+    lastSrcPtr_ = NULL;
+    lastSrcCount_ = 0;
+    lastRtvPtr_ = NULL;
+    lastRtvW_ = 0;
+    lastRtvH_ = 0;
     if (dsv_) { dsv_->Release(); dsv_ = NULL; }
     if (depthTex_) { depthTex_->Release(); depthTex_ = NULL; }
     depthW_ = 0;
@@ -383,7 +421,8 @@ void DmCtrlMesh::DrawController(DmGfx* gfx, int handIdx, bool is3Dof,
 
     const int h = (handIdx == 0) ? 0 : 1;
     const bool draw6Dof = (!is3Dof) && Has6DofMesh(h);
-    if (!draw6Dof && wand3Dof_.empty()) return;
+    const bool draw3DofModel = is3Dof && !mesh3Dof_.empty() && (tex3Dof_ != NULL);
+    if (!draw6Dof && !draw3DofModel && wand3Dof_.empty()) return;
 
     // 保存当前渲染目标与深度状态，并在本次绘制期间临时绑定自带 DSV
     ID3D11RenderTargetView* curRtv = NULL;
@@ -395,40 +434,61 @@ void DmCtrlMesh::DrawController(DmGfx* gfx, int handIdx, bool is3Dof,
 
     bool boundCustomDepth = false;
     if (curRtv && dssDepth_) {
-        ID3D11Resource* res = NULL;
-        curRtv->GetResource(&res);
-        if (res) {
-            ID3D11Texture2D* tex = NULL;
-            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) && tex) {
-                D3D11_TEXTURE2D_DESC td;
-                tex->GetDesc(&td);
-                if (EnsureDepthTarget(gfx, td.Width, td.Height) && dsv_) {
-                    gfx->ctx->ClearDepthStencilView(dsv_, D3D11_CLEAR_DEPTH, 1.0f, 0);
-                    gfx->ctx->OMSetRenderTargets(1, &curRtv, dsv_);
-                    gfx->ctx->OMSetDepthStencilState(dssDepth_, 0);
-                    boundCustomDepth = true;
+        uint32_t rtW = lastRtvW_, rtH = lastRtvH_;
+        if (curRtv != lastRtvPtr_ || rtW == 0 || rtH == 0) {
+            ID3D11Resource* res = NULL;
+            curRtv->GetResource(&res);
+            if (res) {
+                ID3D11Texture2D* tex = NULL;
+                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) && tex) {
+                    D3D11_TEXTURE2D_DESC td;
+                    tex->GetDesc(&td);
+                    rtW = td.Width;
+                    rtH = td.Height;
+                    lastRtvPtr_ = curRtv;
+                    lastRtvW_ = rtW;
+                    lastRtvH_ = rtH;
+                    tex->Release();
                 }
-                tex->Release();
+                res->Release();
             }
-            res->Release();
+        }
+        if (rtW > 0 && rtH > 0 && EnsureDepthTarget(gfx, rtW, rtH) && dsv_) {
+            gfx->ctx->ClearDepthStencilView(dsv_, D3D11_CLEAR_DEPTH, 1.0f, 0);
+            gfx->ctx->OMSetRenderTargets(1, &curRtv, dsv_);
+            gfx->ctx->OMSetDepthStencilState(dssDepth_, 0);
+            boundCustomDepth = true;
         }
     }
 
     const M4 R = M4FromQuat(QNorm(rot));
     gfx->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    if (draw6Dof) {
+    if (draw6Dof || draw3DofModel) {
         // 重置桌面绘制残留的 UV 子矩形 / 光标叠加 / HDR 与 CAS 参数
         gfx->SetUv(0.0f, 0.0f, 1.0f, 1.0f);
         gfx->SetCursorRect(0.0f, 0.0f, 0.0f, 0.0f);
         gfx->SetSurfaceMode(true, false, 0.0f);
 
-        TransformMesh(mesh6Dof_[h], pos, R, scratch_);
+        const std::vector<DmVert>& srcMesh = draw6Dof ? mesh6Dof_[h] : mesh3Dof_;
+        ID3D11ShaderResourceView* srcTex   = draw6Dof ? tex6Dof_[h]  : tex3Dof_;
+        const bool samePose = cacheValid_ && lastSrcPtr_ == srcMesh.data() && lastSrcCount_ == srcMesh.size() &&
+                              fabsf(lastPos_.x - pos.x) < 1e-5f && fabsf(lastPos_.y - pos.y) < 1e-5f && fabsf(lastPos_.z - pos.z) < 1e-5f &&
+                              fabsf(lastRot_.w - rot.w) < 1e-5f && fabsf(lastRot_.x - rot.x) < 1e-5f &&
+                              fabsf(lastRot_.y - rot.y) < 1e-5f && fabsf(lastRot_.z - rot.z) < 1e-5f;
+        if (!samePose) {
+            TransformMesh(srcMesh, pos, R, scratch_);
+            lastSrcPtr_ = srcMesh.data();
+            lastSrcCount_ = srcMesh.size();
+            lastPos_ = pos;
+            lastRot_ = rot;
+            cacheValid_ = true;
+        }
         const int total = (int)scratch_.size();
         for (int off = 0; off < total; off += kMaxChunkVerts) {
             int cnt = total - off;
             if (cnt > kMaxChunkVerts) cnt = kMaxChunkVerts;
-            gfx->DrawQuad(scratch_.data() + off, cnt, tex6Dof_[h], a, false);
+            gfx->DrawQuad(scratch_.data() + off, cnt, srcTex, a, false);
         }
     } else {
         for (size_t pi = 0; pi < wand3Dof_.size(); ++pi) {

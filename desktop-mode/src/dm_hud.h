@@ -22,6 +22,15 @@ struct DmHud {
     std::vector<uint32_t> pixels;
     std::vector<uint8_t> colorBits;
     std::vector<uint8_t> maskBits;
+    HDC gdiColorDC = NULL, gdiMaskDC = NULL;
+    HBITMAP gdiColorBmp = NULL, gdiMaskBmp = NULL;
+    HGDIOBJ gdiOldColor = NULL, gdiOldMask = NULL;
+    void* gdiColorPtr = NULL;
+    void* gdiMaskPtr = NULL;
+    int gdiW = 0, gdiH = 0;
+    HFONT gdiFont = NULL, gdiFontTitle = NULL;
+    int gdiFontPx = 0;
+    std::wstring lastSig;
 
     void Ensure(ID3D11Device* dev);
     void Rebuild(ID3D11Device* dev, ID3D11DeviceContext* ctx, const DmHudData& d, int fontPxIn);

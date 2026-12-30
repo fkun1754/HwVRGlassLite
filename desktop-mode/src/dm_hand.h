@@ -142,6 +142,7 @@ private:
     float           pressSec_    = 0.0f;
     float           pressU_      = 0.0f;
     float           pressV_      = 0.0f;
+    bool            clickLocked_ = false;
     int             grabScreen_  = -1;
     Vec3            grabRefPos_{};
     Quat            grabRefRot_{};

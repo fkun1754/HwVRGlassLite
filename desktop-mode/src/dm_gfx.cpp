@@ -1,9 +1,11 @@
 // dm_gfx.cpp
 #include "dm_gfx.h"
 #include "dm_log.h"
+#include <dxgi.h>
 #include <d3dcompiler.h>
 #include <wincodec.h>
 #include <stdio.h>
+#include <cwctype>
 
 #pragma comment(lib, "d3dcompiler")
 #pragma comment(lib, "windowscodecs")
@@ -294,17 +296,103 @@ static bool Compile(const char* src, const char* entry, const char* target, ID3D
     return true;
 }
 
+static bool IsGlassesOutputDesc(const DXGI_OUTPUT_DESC& od) {
+    int ow = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+    int oh = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+    if ((ow == 3200 && oh == 1600) || (ow == 1600 && oh == 3200)) return true;
+    auto hasToken = [](const wchar_t* s) -> bool {
+        if (!s || !s[0]) return false;
+        std::wstring u(s);
+        for (size_t i = 0; i < u.size(); i++) u[i] = (wchar_t)towupper(u[i]);
+        return u.find(L"HUAWEI") != std::wstring::npos ||
+               u.find(L"HWV") != std::wstring::npos ||
+               u.find(L"AV03") != std::wstring::npos;
+    };
+    if (hasToken(od.DeviceName)) return true;
+    DISPLAY_DEVICEW dd; ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
+    if (EnumDisplayDevicesW(od.DeviceName, 0, &dd, 0)) {
+        if (hasToken(dd.DeviceString) || hasToken(dd.DeviceID)) return true;
+    }
+    return false;
+}
+
 bool DmGfx::Create(const std::string& shaderSrc, std::string* err) {
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL fl;
     D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, want, 2,
-                                   D3D11_SDK_VERSION, &dev, &fl, &ctx);
+
+    // 显式枚举 DXGI 适配器：优先匹配挂载眼镜输出的 GPU（兼容 AMD/Intel/NVIDIA 及 Optimus 双显），
+    // 未找到眼镜输出时回退到独立显存最大的硬件 GPU，最后回退默认硬件设备。
+    IDXGIAdapter1* chosenAd = NULL;
+    DXGI_ADAPTER_DESC1 chosenDesc{};
+    bool matchedGlasses = false;
+    IDXGIFactory1* fac = NULL;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&fac)) && fac) {
+        IDXGIAdapter1* bestVramAd = NULL;
+        DXGI_ADAPTER_DESC1 bestVramDesc{};
+        SIZE_T bestVram = 0;
+        for (UINT ai = 0; ; ai++) {
+            IDXGIAdapter1* ad = NULL;
+            if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(ad->GetDesc1(&desc))) { ad->Release(); continue; }
+            bool isSoftware = ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) || (desc.VendorId == 0x1414);
+            if (!isSoftware && (!bestVramAd || desc.DedicatedVideoMemory > bestVram)) {
+                if (bestVramAd) bestVramAd->Release();
+                bestVramAd = ad;
+                bestVramAd->AddRef();
+                bestVramDesc = desc;
+                bestVram = desc.DedicatedVideoMemory;
+            }
+            if (!matchedGlasses && !isSoftware) {
+                for (UINT oi = 0; ; oi++) {
+                    IDXGIOutput* out = NULL;
+                    if (ad->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+                    DXGI_OUTPUT_DESC od{};
+                    if (SUCCEEDED(out->GetDesc(&od)) && IsGlassesOutputDesc(od)) {
+                        chosenAd = ad;
+                        chosenAd->AddRef();
+                        chosenDesc = desc;
+                        matchedGlasses = true;
+                    }
+                    out->Release();
+                    if (matchedGlasses) break;
+                }
+            }
+            ad->Release();
+        }
+        if (!chosenAd && bestVramAd) {
+            chosenAd = bestVramAd;
+            chosenDesc = bestVramDesc;
+            bestVramAd = NULL;
+        }
+        if (bestVramAd) bestVramAd->Release();
+        fac->Release();
+    }
+
+    HRESULT hr = E_FAIL;
+    if (chosenAd) {
+        hr = D3D11CreateDevice(chosenAd, D3D_DRIVER_TYPE_UNKNOWN, NULL, flags, want, 2,
+                               D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        if (SUCCEEDED(hr)) {
+            DmLog("D3D11 适配器：%S (Vendor=0x%04X VRAM=%lluMB, %s)",
+                  chosenDesc.Description, (unsigned)chosenDesc.VendorId,
+                  (unsigned long long)(chosenDesc.DedicatedVideoMemory / (1024ull * 1024ull)),
+                  matchedGlasses ? "匹配眼镜输出" : "最大显存硬件GPU");
+        } else {
+            DmLog("D3D11 指定适配器创建失败 hr=0x%08lX，回退默认硬件设备", (unsigned long)hr);
+        }
+        chosenAd->Release();
+    }
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, flags, want, 2,
+                               D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    }
     if (FAILED(hr)) { if (err) *err = "D3D11CreateDevice 失败"; return false; }
     {
         IDXGIDevice1* dx1 = NULL;
         if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx1)) && dx1) {
-            dx1->SetMaximumFrameLatency(1);    // 降低 GPU 排队帧延迟
+            dx1->SetMaximumFrameLatency(2);    // 2 帧缓冲避免单帧微小抖动直接掉半帧
             dx1->Release();
         }
     }
@@ -345,15 +433,20 @@ bool DmGfx::Create(const std::string& shaderSrc, std::string* err) {
     dev->CreateBuffer(&bd, NULL, &vb);
 
     D3D11_SAMPLER_DESC sd; ZeroMemory(&sd, sizeof(sd));
-    sd.Filter = D3D11_FILTER_ANISOTROPIC;
-    sd.MaxAnisotropy = 16;
-    sd.MipLODBias = -0.35f;
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.MaxAnisotropy = 1;
+    sd.MipLODBias = 0.0f;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     dev->CreateSamplerState(&sd, &sampLinear);
+    sd.Filter = D3D11_FILTER_ANISOTROPIC;
+    sd.MaxAnisotropy = 8;
+    sd.MipLODBias = -0.35f;
+    dev->CreateSamplerState(&sd, &sampAniso);
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     sd.MaxAnisotropy = 1;
+    sd.MipLODBias = 0.0f;
     dev->CreateSamplerState(&sd, &sampPoint);
 
     D3D11_BLEND_DESC bld; ZeroMemory(&bld, sizeof(bld));
@@ -394,6 +487,7 @@ void DmGfx::Destroy() {
     if (cbPass) { cbPass->Release(); cbPass = NULL; }
     if (vb) { vb->Release(); vb = NULL; }
     if (sampLinear) { sampLinear->Release(); sampLinear = NULL; }
+    if (sampAniso) { sampAniso->Release(); sampAniso = NULL; }
     if (sampPoint) { sampPoint->Release(); sampPoint = NULL; }
     if (blendAlpha) { blendAlpha->Release(); blendAlpha = NULL; }
     if (blendOpaque) { blendOpaque->Release(); blendOpaque = NULL; }
@@ -673,7 +767,8 @@ void DmGfx::DrawQuad(const DmVert* verts, int n, ID3D11ShaderResourceView* srv, 
     ctx->VSSetShader(vsQuad, NULL, 0);
     ctx->PSSetShader(psQuad, NULL, 0);
     ctx->PSSetShaderResources(0, 1, &srv);
-    ctx->PSSetSamplers(0, 1, pointSample ? &sampPoint : &sampLinear);
+    ID3D11SamplerState* useSamp = pointSample ? sampPoint : ((g_surfOpaque > 0.5f && sampAniso) ? sampAniso : sampLinear);
+    ctx->PSSetSamplers(0, 1, &useSamp);
     ctx->OMSetBlendState(blendAlpha, NULL, 0xFFFFFFFF);
     // 染色/UV 由调用者在 BeginEye 之后设置（见 SetQuadParams）
     const float tint[4] = { 1, 1, 1, opacity };

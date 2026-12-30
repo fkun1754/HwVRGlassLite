@@ -36,6 +36,7 @@
 #include "dm_cf20.h"
 #include "dm_handtrack.h"
 #include "dm_ctrlmesh.h"
+#include "../../ctrl_telemetry.h"
 
 static const float kPi = 3.14159265358979f;
 static bool g_oeResetReq = false;      // 姿态归零时同步复位 1€ 滤波器
@@ -1140,6 +1141,7 @@ static void CheckSettingsFile() {
             g_rec.cfg.quality    = GetPrivateProfileIntW(L"capture", L"quality", 1, DmIniPath().c_str());
             g_rec.cfg.viewMode   = GetPrivateProfileIntW(L"capture", L"view", 0, DmIniPath().c_str());
             g_rec.cfg.aspectMode = GetPrivateProfileIntW(L"capture", L"aspect", 0, DmIniPath().c_str());
+            g_rec.cfg.audioMode  = GetPrivateProfileIntW(L"capture", L"audio", 1, DmIniPath().c_str());
             if (!_wcsicmp(quickCmd, L"screenshot")) {
                 g_screenshotReq = true;
             } else {
@@ -1249,6 +1251,7 @@ static void CheckSettingsFile() {
                 g_rec.cfg.quality    = GetPrivateProfileIntW(L"capture", L"quality", 1, DmIniPath().c_str());
                 g_rec.cfg.viewMode   = GetPrivateProfileIntW(L"capture", L"view", 0, DmIniPath().c_str());
                 g_rec.cfg.aspectMode = GetPrivateProfileIntW(L"capture", L"aspect", 0, DmIniPath().c_str());
+                g_rec.cfg.audioMode  = GetPrivateProfileIntW(L"capture", L"audio", 1, DmIniPath().c_str());
                 g_screenshotReq = true;
             } else if (!_wcsicmp(cmd, L"rec_toggle") || !_wcsicmp(cmd, L"rec_start") || !_wcsicmp(cmd, L"rec_stop")) {
                 bool wantStart = (!_wcsicmp(cmd, L"rec_start")) || (!_wcsicmp(cmd, L"rec_toggle") && !g_rec.recording);
@@ -1259,6 +1262,7 @@ static void CheckSettingsFile() {
                     g_rec.cfg.quality    = GetPrivateProfileIntW(L"capture", L"quality", 1, DmIniPath().c_str());
                     g_rec.cfg.viewMode   = GetPrivateProfileIntW(L"capture", L"view", 0, DmIniPath().c_str());
                     g_rec.cfg.aspectMode = GetPrivateProfileIntW(L"capture", L"aspect", 0, DmIniPath().c_str());
+                    g_rec.cfg.audioMode  = GetPrivateProfileIntW(L"capture", L"audio", 1, DmIniPath().c_str());
                     std::wstring err;
                     if (g_rec.StartRecording(g_gfx.eyeW ? g_gfx.eyeW : 1600, g_gfx.eyeH ? g_gfx.eyeH : 1600, DmExeDir(), &err)) {
                         DmWriteInt(L"capture", L"recording", 1, DmIniPath());
@@ -1459,9 +1463,15 @@ static void DmSampleMetrics() {
         }
         li = i; lk = k; lu = u; first = false;
     }
-    // CPU 温度（WMI 有开销，5 秒一次）
+    // CPU 温度（WMI 有开销，5 秒一次；连续失败 2 次后自动停用，避免反复阻塞）
     static ULONGLONG tCpu = 0;
-    if (now - tCpu > 5000) { tCpu = now; g_mCpuTemp = DmCpuTempWmi(); }
+    static int wmiFailCount = 0;
+    if (wmiFailCount < 2 && now - tCpu > 5000) {
+        tCpu = now;
+        float t = DmCpuTempWmi();
+        if (t > 0.0f) { g_mCpuTemp = t; wmiFailCount = 0; }
+        else          { wmiFailCount++; }
+    }
     // GPU 占用 / 温度
     if (DmNvmlInit()) {
         DmNvmlUtil ut; ZeroMemory(&ut, sizeof(ut));
@@ -1480,6 +1490,78 @@ static void DmSampleMetrics() {
     DmSampleDiskIO();
 }
 
+// 导出高性能 GPU 提示符号（Optimus / AMD PowerXpress 混合显卡笔记本优先选独显）
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int   AmdPowerXpressRequestHighPerformance = 1;
+}
+
+// 后台低优先级监控线程：把 WMI/PDH/NVML 与 vrserver.exe 进程快照彻底移出 90Hz 渲染线程
+static CRITICAL_SECTION g_bgMonCs;
+static bool             g_bgMonCsInited = false;
+static HANDLE           g_bgMonThread   = NULL;
+static HANDLE           g_bgMonStopEvt  = NULL;
+static volatile LONG    g_bgVrAlive     = 0;
+static float            g_snapCpuPct = 0.0f, g_snapCpuTemp = -1.0f;
+static float            g_snapGpuPct = -1.0f, g_snapGpuTemp = -1.0f;
+static float            g_snapMemPct = 0.0f, g_snapDiskPct = 0.0f;
+static double           g_snapMemUsedGB = 0.0, g_snapMemTotalGB = 0.0;
+static wchar_t          g_snapDiskDrv = 0;
+
+static DWORD WINAPI DmBgMonitorProc(LPVOID) {
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    while (WaitForSingleObject(g_bgMonStopEvt, 0) != WAIT_OBJECT_0) {
+        if (g_st.hudPanel != 0) {
+            DmSampleMetrics();
+            EnterCriticalSection(&g_bgMonCs);
+            g_snapCpuPct     = g_mCpuPct;
+            g_snapCpuTemp    = g_mCpuTemp;
+            g_snapGpuPct     = g_mGpuPct;
+            g_snapGpuTemp    = g_mGpuTemp;
+            g_snapMemPct     = g_mMemPct;
+            g_snapMemUsedGB  = g_mMemUsedGB;
+            g_snapMemTotalGB = g_mMemTotalGB;
+            g_snapDiskPct    = g_mDiskPct;
+            g_snapDiskDrv    = g_mDiskDrv;
+            LeaveCriticalSection(&g_bgMonCs);
+        }
+        bool vr = false;
+        HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hs != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe; ZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
+            if (Process32FirstW(hs, &pe)) do {
+                if (!_wcsicmp(pe.szExeFile, L"vrserver.exe") || !_wcsicmp(pe.szExeFile, L"vrmonitor.exe")) vr = true;
+            } while (!vr && Process32NextW(hs, &pe));
+            CloseHandle(hs);
+        }
+        InterlockedExchange(&g_bgVrAlive, vr ? 1 : 0);
+        if (WaitForSingleObject(g_bgMonStopEvt, 1000) == WAIT_OBJECT_0) break;
+    }
+    CoUninitialize();
+    return 0;
+}
+
+static void StartBgMonitorThread() {
+    if (!g_bgMonCsInited) { InitializeCriticalSection(&g_bgMonCs); g_bgMonCsInited = true; }
+    if (!g_bgMonStopEvt)  g_bgMonStopEvt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_bgMonThread && g_bgMonStopEvt) {
+        ResetEvent(g_bgMonStopEvt);
+        g_bgMonThread = CreateThread(NULL, 0, DmBgMonitorProc, NULL, 0, NULL);
+    }
+}
+
+static void StopBgMonitorThread() {
+    if (g_bgMonStopEvt) SetEvent(g_bgMonStopEvt);
+    if (g_bgMonThread) {
+        WaitForSingleObject(g_bgMonThread, 1500);
+        CloseHandle(g_bgMonThread);
+        g_bgMonThread = NULL;
+    }
+    if (g_bgMonStopEvt) { CloseHandle(g_bgMonStopEvt); g_bgMonStopEvt = NULL; }
+    if (g_bgMonCsInited) { DeleteCriticalSection(&g_bgMonCs); g_bgMonCsInited = false; }
+}
+
 static std::wstring DmTempStr(float t) {
     if (t <= 0.0f) return L"—";
     return Fmt(L"%.0f°C", t);
@@ -1491,7 +1573,19 @@ static void BuildHudData(DmHudData* d) {
     d->showKeys = 0;    // 只保留状态信息，不再显示快捷键列
     d->panel.clear();
     d->keys.clear();
-    DmSampleMetrics();
+    if (g_bgMonCsInited) {
+        EnterCriticalSection(&g_bgMonCs);
+        g_mCpuPct     = g_snapCpuPct;
+        g_mCpuTemp    = g_snapCpuTemp;
+        g_mGpuPct     = g_snapGpuPct;
+        g_mGpuTemp    = g_snapGpuTemp;
+        g_mMemPct     = g_snapMemPct;
+        g_mMemUsedGB  = g_snapMemUsedGB;
+        g_mMemTotalGB = g_snapMemTotalGB;
+        g_mDiskPct    = g_snapDiskPct;
+        g_mDiskDrv    = g_snapDiskDrv;
+        LeaveCriticalSection(&g_bgMonCs);
+    }
 
     const wchar_t* s3d = (g_st.sbsMode == 0) ? L"2D"
                        : (g_st.sbsMode == 1) ? L"SBS 半宽"
@@ -2488,8 +2582,12 @@ static int RunDesktopMode() {
     }
     DmUiRegisterHotkey();
     g_scene.ResetToHead(g_headPos, g_headRot);
+    StartBgMonitorThread();
 
     ULONGLONG tPrev = GetTickCount64();
+    LARGE_INTEGER qDtFreq{}, qDtPrev{};
+    QueryPerformanceFrequency(&qDtFreq);
+    QueryPerformanceCounter(&qDtPrev);
     ULONGLONG tHud = 0, tStat = 0, tSettings = 0;
     g_fpsT0 = tPrev;
 
@@ -2519,42 +2617,36 @@ static int RunDesktopMode() {
         }
 
         ULONGLONG now = GetTickCount64();
-        double dt = (now - tPrev) / 1000.0;
+        LARGE_INTEGER qDtNow{};
+        QueryPerformanceCounter(&qDtNow);
+        double dt = (qDtFreq.QuadPart > 0)
+                  ? (double)(qDtNow.QuadPart - qDtPrev.QuadPart) / (double)qDtFreq.QuadPart
+                  : (now - tPrev) / 1000.0;
+        qDtPrev = qDtNow;
+        if (dt < 0.0005) dt = 0.0005;
+        if (dt > 0.05)   dt = 0.05;
         tPrev = now;
 
         g_hk.Tick(now, FireAction);
-        // SteamVR 真起来时让出屏幕（SteamVR 会抢面板进直连模式）。
-        // 但客户端切换流程里 SteamVR 会"被杀又自启"一下，所以：
-        //   ① 启动后前 20 秒不看（宽限期，此时它在收尾/重试）
-        //   ② 要连续 3 次（约 3 秒）都看到 vrserver 才认定是真启动
+        // SteamVR 进程检测已移至后台监控线程，主渲染线程仅零开销读原子标志
         {
             static ULONGLONG tCheck = 0;
             static ULONGLONG tStartW = GetTickCount64();
             static int vrHits = 0;
             if (now - tCheck > 1000) {
                 tCheck = now;
-                HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-                if (hs != INVALID_HANDLE_VALUE) {
-                    PROCESSENTRY32W pe; ZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
-                    bool vr = false;
-                    if (Process32FirstW(hs, &pe)) do {
-                        if (!_wcsicmp(pe.szExeFile, L"vrserver.exe") || !_wcsicmp(pe.szExeFile, L"vrmonitor.exe")) vr = true;
-                    } while (!vr && Process32NextW(hs, &pe));
-                    CloseHandle(hs);
-                    if (now - tStartW > 20000 && vr) {
-                        vrHits++;
-                        if (vrHits >= 3) {
-                            // 桌面模式期间 SteamVR 会自己重启来抢屏：能杀就杀（有权限时），
-                            // 杀不掉（普通权限）才让出屏幕退出。
-                            int killed = DmKillVrProcesses();
-                            DmLog("检测到 SteamVR 运行：已尝试结束 %d 个进程%s", killed,
-                                  killed > 0 ? "，继续渲染" : "（权限不足），让出屏幕并退出");
-                            if (killed <= 0) g_quit = true;
-                            vrHits = 0;
-                        }
-                    } else {
+                bool vr = (InterlockedCompareExchange(&g_bgVrAlive, 0, 0) != 0);
+                if (now - tStartW > 20000 && vr) {
+                    vrHits++;
+                    if (vrHits >= 3) {
+                        int killed = DmKillVrProcesses();
+                        DmLog("检测到 SteamVR 运行：已尝试结束 %d 个进程%s", killed,
+                              killed > 0 ? "，继续渲染" : "（权限不足），让出屏幕并退出");
+                        if (killed <= 0) g_quit = true;
                         vrHits = 0;
                     }
+                } else {
+                    vrHits = 0;
                 }
             }
         }
@@ -2988,6 +3080,29 @@ static int RunDesktopMode() {
                     g_cf20VolDnNow  = false;
                 }
             }
+            // 每 500ms 将 3DoF/6DoF 手柄在线状态与真实电量写入共享内存，供客户端首页显示
+            static ULONGLONG s_lastCtrlTelMs = 0;
+            ULONGLONG telNow = GetTickCount64();
+            if (telNow - s_lastCtrlTelMs >= 500ULL) {
+                s_lastCtrlTelMs = telNow;
+                HwVrCtrlTelemetry tel{};
+                tel.source     = 2;
+                tel.is6DofMode = g_6dof.IsRunning() ? 1 : 0;
+                tel.cf20Conn   = g_cf20.IsConnected() ? 1 : 0;
+                tel.cf20Bat    = tel.cf20Conn ? g_cf20.Battery() : 0;
+                std::string mac = g_cf20.ConnectedMac();
+                if (!mac.empty()) strncpy(tel.cf20Mac, mac.c_str(), sizeof(tel.cf20Mac) - 1);
+                if (g_6dof.IsRunning()) {
+                    Dm6DofSample s6;
+                    if (g_6dof.Poll(&s6)) {
+                        tel.left6Conn  = s6.ctrl[0].connected ? 1 : 0;
+                        tel.left6Bat   = s6.ctrl[0].connected ? s6.ctrl[0].battery : 0;
+                        tel.right6Conn = s6.ctrl[1].connected ? 1 : 0;
+                        tel.right6Bat  = s6.ctrl[1].connected ? s6.ctrl[1].battery : 0;
+                    }
+                }
+                HwVrCtrlTelemetryWrite(tel);
+            }
         }
 
         bool anyNeedRestart = false;
@@ -2999,18 +3114,21 @@ static int RunDesktopMode() {
             g_caps[ci].UpdateCursor(g_gfx.dev);
         }
         bool dispChanged = (InterlockedExchange(&g_dmDisplayChanged, 0) != 0);
-        if (dispChanged || anyNeedRestart || (g_capRetryAt > 0 && now >= g_capRetryAt) || (now - g_lastTopoCheck > 600)) {
+        if (dispChanged || anyNeedRestart || (g_capRetryAt > 0 && now >= g_capRetryAt) || g_capCount == 0 || (now - g_lastTopoCheck > 5000)) {
             bool dueRetry = (g_capRetryAt > 0 && now >= g_capRetryAt);
             if (dueRetry) g_capRetryAt = 0;
             g_lastTopoCheck = now;
-            // 显示器排布变更时同步移动眼镜输出窗口并始终刷新鼠标隔离墙（避免其他屏移动导致 g_safeRects 过期）
-            if (g_out.IsValid()) {
+            if (g_out.IsValid() && (dispChanged || anyNeedRestart || dueRetry || g_capCount == 0)) {
                 g_out.SyncPosition(g_gfx.dev);
                 RefreshGlassesRect();
             }
             auto curMons = DmEnumMonitors(g_out.deviceName);
             std::wstring sig = BuildMonTopoSig(curMons);
             if (dispChanged || anyNeedRestart || dueRetry || sig != g_monTopoSig || g_capCount == 0) {
+                if (g_out.IsValid() && !(dispChanged || anyNeedRestart || dueRetry || g_capCount == 0)) {
+                    g_out.SyncPosition(g_gfx.dev);
+                    RefreshGlassesRect();
+                }
                 DmLog("检测到显示器拓扑变化或采集需恢复，同步更新多屏采集/排布");
                 DmPushGlassesToOuterEdge(false);
                 SyncCaptureMonitors(anyNeedRestart || dueRetry);
@@ -3141,7 +3259,7 @@ static int RunDesktopMode() {
         // 屏幕锚定在回中原点 (0,0,0)，6DoF 坐姿头部平移仅作用于每眼视图矩阵，使虚拟屏在 3D 空间稳如磐石
         g_scene.Update((float)dt, Vec3(0, 0, 0), g_headRot, sceneSt, false);
 
-        if (now - tHud > 200 || (g_toastText != g_toastShown && now < g_toastUntil)) {
+        if (now - tHud > 1000 || (g_toastText != g_toastShown && now < g_toastUntil)) {
             tHud = now;
             if (g_st.hudPanel) {
                 // 横向/竖向两种纹理尺寸（换方向时重建纹理）
@@ -3208,7 +3326,7 @@ static int RunDesktopMode() {
             }
         }
 
-        if (now - tSettings > 50) { tSettings = now; CheckSettingsFile(); }
+        if (now - tSettings > 300) { tSettings = now; CheckSettingsFile(); }
         if (g_settingsDirty && now - g_lastSave > 1200) SaveNow();
         if (g_monLayoutDirtyAt > 0 && now >= g_monLayoutDirtyAt) SaveMonitorLayout();
 
@@ -3242,6 +3360,7 @@ static int RunDesktopMode() {
 
     SaveNow();
     SaveMonitorLayout();
+    StopBgMonitorThread();
     g_rec.Destroy();
     DmWriteInt(L"capture", L"recording", 0, DmIniPath());
     if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = NULL; }

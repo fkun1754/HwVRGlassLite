@@ -25,6 +25,7 @@ void DmHandInteractor::ResetState() {
     lastScreen_ = -1;
     grabScreen_ = -1;
     pressSec_   = 0.0f;
+    clickLocked_ = false;
     filtU_.Reset();
     filtV_.Reset();
 }
@@ -98,17 +99,34 @@ DmHandAction DmHandInteractor::Update(const DmHeadPose& head,
         float smU = Clampf(filtU_.Filter(hit.u, dtClamped, minCutoff, beta, 1.0f), 0.0f, 1.0f);
         float smV = Clampf(filtV_.Filter(hit.v, dtClamped, minCutoff, beta, 1.0f), 0.0f, 1.0f);
 
-        // 点击防飘移锁定：按下/捏合后的前 180ms 内若位移小于 1.6% 屏宽，锁死在落点避免点偏小按钮
+        // 左右键点击防抖锁定：按下时锁死在落点，位移未超过阈值（约 2.2% 屏宽）不触发光标移动，超过阈值后才解锁拖拽
+        const float kClickLockRadius = 0.022f;
+        const bool leftRise  = (trigNow  && !prevTrig_);
+        const bool rightRise = (rightNow && !prevRight_);
+        const bool anyBtnNow = (trigNow || rightNow);
+        if (leftRise || rightRise) {
+            pressSec_    = 0.0f;
+            pressU_      = (hasLastUv_ && lastScreen_ == hit.screenIdx) ? lastU_ : smU;
+            pressV_      = (hasLastUv_ && lastScreen_ == hit.screenIdx) ? lastV_ : smV;
+            clickLocked_ = true;
+        }
         float outU = smU;
         float outV = smV;
-        bool clickLocked = false;
-        if (trigNow && prevTrig_ && state_ == DM_IS_PRESSED) {
+        if (anyBtnNow && clickLocked_) {
             float dpu = smU - pressU_;
             float dpv = smV - pressV_;
-            if (pressSec_ < 0.18f && (dpu * dpu + dpv * dpv) < (0.016f * 0.016f)) {
+            if ((dpu * dpu + dpv * dpv) < (kClickLockRadius * kClickLockRadius)) {
                 outU = pressU_;
                 outV = pressV_;
-                clickLocked = true;
+            } else {
+                clickLocked_ = false;
+            }
+        } else if (!anyBtnNow) {
+            // 松开瞬间若仍处于锁定态，确保弹起事件落在原锚点，不因松手抖动偏离按钮
+            if (clickLocked_) {
+                outU = pressU_;
+                outV = pressV_;
+                clickLocked_ = false;
             }
         }
 
@@ -116,10 +134,9 @@ DmHandAction DmHandInteractor::Update(const DmHeadPose& head,
         float duMove = outU - lastU_;
         float dvMove = outV - lastV_;
         float distMove = sqrtf(duMove * duMove + dvMove * dvMove);
-        float deadzone = (trigNow || state_ == DM_IS_DRAGGING) ? 0.0008f : 0.0028f;
+        float deadzone = (anyBtnNow && !clickLocked_) ? 0.0008f : 0.0028f;
         bool moved = (!hasLastUv_ || lastScreen_ != hit.screenIdx ||
-                      (!clickLocked && distMove > deadzone) ||
-                      trigNow != prevTrig_ || rightNow != prevRight_);
+                      (!clickLocked_ && distMove > deadzone));
         if (moved) {
             act.moveCursor = true;
             act.screenIdx  = hit.screenIdx;
@@ -131,34 +148,28 @@ DmHandAction DmHandInteractor::Update(const DmHeadPose& head,
             hasLastUv_     = true;
         }
 
-        if (trigNow && !prevTrig_) {
+        if (leftRise) {
             act.leftDown = true;
-            pressSec_ = 0.0f;
-            pressU_   = outU;
-            pressV_   = outV;
-            state_    = DM_IS_PRESSED;
+            state_ = DM_IS_PRESSED;
         } else if (trigNow && prevTrig_) {
             pressSec_ += dtClamped;
-            float du = smU - pressU_;
-            float dv = smV - pressV_;
-            if (pressSec_ >= 0.18f || (du * du + dv * dv) >= (0.016f * 0.016f)) {
-                state_ = DM_IS_DRAGGING;
-            }
+            state_ = clickLocked_ ? DM_IS_PRESSED : DM_IS_DRAGGING;
         } else if (!trigNow && prevTrig_) {
             act.leftUp = true;
             state_     = DM_IS_HOVER;
         } else {
-            state_ = DM_IS_HOVER;
+            state_ = rightNow ? (clickLocked_ ? DM_IS_PRESSED : DM_IS_DRAGGING) : DM_IS_HOVER;
         }
 
-        if (rightNow && !prevRight_) act.rightDown = true;
+        if (rightRise)               act.rightDown = true;
         if (!rightNow && prevRight_) act.rightUp   = true;
 
         if (ctrl.connected && fabsf(ctrl.joyY) > 0.15f) {
-            // 去掉 0.15 死区并做平滑二次响应，细推慢滚、大推快滚
+            // 去掉 0.15 死区并做平滑二次响应，细推慢滚、大推快滚；3DoF CF20 触摸板额外提高 2.5 倍滚动速度
             float sgn = (ctrl.joyY >= 0.0f) ? 1.0f : -1.0f;
             float mag = (fabsf(ctrl.joyY) - 0.15f) / 0.85f;
-            act.scrollDelta = sgn * (0.4f * mag + 0.6f * mag * mag) * dtSec * 8.0f;
+            float speedMul = (mode_ == DM_HAND_CF20) ? 20.0f : 8.0f;
+            act.scrollDelta = sgn * (0.4f * mag + 0.6f * mag * mag) * dtSec * speedMul;
         }
     } else {
         if (!trigNow && prevTrig_)   act.leftUp  = true;
@@ -628,8 +639,10 @@ void DmHandInputDispatcher::Dispatch(const DmHandAction& act,
     if (fabsf(act.scrollDelta) > 1e-4f) {
         scrollAccum_ += act.scrollDelta * (float)WHEEL_DELTA;
         ULONGLONG nowMs = GetTickCount64();
-        if (fabsf(scrollAccum_) >= 60.0f && (nowMs - lastWheelMs_ >= 35ULL) && count < 4) {
+        if (fabsf(scrollAccum_) >= 30.0f && (nowMs - lastWheelMs_ >= 16ULL) && count < 4) {
             LONG step = (LONG)scrollAccum_;
+            if (step > 360) step = 360;
+            else if (step < -360) step = -360;
             scrollAccum_ -= (float)step;
             lastWheelMs_ = nowMs;
             ZeroMemory(&batch[count], sizeof(INPUT));
@@ -639,7 +652,7 @@ void DmHandInputDispatcher::Dispatch(const DmHandAction& act,
             count++;
         }
     } else {
-        scrollAccum_ *= 0.8f;
+        scrollAccum_ *= 0.85f;
         if (fabsf(scrollAccum_) < 1.0f) scrollAccum_ = 0.0f;
     }
 
