@@ -10,6 +10,7 @@
 #include <deque>
 #include "dm_log.h"
 #include "audio_capture.h"
+#include "../../desk_rec_shm.h"
 
 struct DmCaptureConfig {
     std::wstring outDir;   // 空则默认 <HwVRGlassLite>\Captures
@@ -51,6 +52,15 @@ struct DmRecorder {
     bool csInit = false;
     bool stopReq = false;
     std::deque<std::vector<uint8_t>> queue;
+
+    // 跨模式无缝录屏：向主程序 HwVRGlassLite.exe 共享内存推送桌面模式眼图
+    HANDLE shmMap = NULL;
+    DeskRecShm* shm = NULL;
+    ULONGLONG shmLastProbeMs = 0;
+    ULONGLONG shmLastPushMs = 0;
+    std::vector<uint8_t> shmLeftCache;
+    bool shmPendingRight = false;
+    uint32_t shmEyeW = 0, shmEyeH = 0, shmAspect = 0;
 
     static void EnsureDirRecursive(const std::wstring& dir) {
         if (dir.empty()) return;
@@ -434,6 +444,68 @@ struct DmRecorder {
             }
         }
 
+        // 1.5) 跨模式无缝录屏：若主程序正在统一录屏，将桌面模式画面推送到共享内存
+        {
+            ULONGLONG nowMs = GetTickCount64();
+            if (!shm && (nowMs - shmLastProbeMs >= 250ULL)) {
+                shmLastProbeMs = nowMs;
+                HANDLE hm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kDeskRecShmName);
+                if (hm) {
+                    DeskRecShm* p = (DeskRecShm*)MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, DeskRecShmTotalSize());
+                    if (p) { shmMap = hm; shm = p; }
+                    else { CloseHandle(hm); }
+                }
+            }
+            if (shm && InterlockedCompareExchange(&shm->active, 0, 0) != 0) {
+                uint32_t wantW = shm->eyeW, wantH = shm->eyeH;
+                uint32_t wantView = shm->viewMode, wantAsp = shm->aspectMode;
+                uint32_t wantFps = (shm->fps >= 15 && shm->fps <= 60) ? shm->fps : 30;
+                size_t frameBytes = (size_t)(wantView ? wantW * 2 : wantW) * (size_t)wantH * 4;
+                if (wantW >= 64 && wantH >= 64 && frameBytes <= kDeskRecMaxBytes) {
+                    if (e == 0) {
+                        shmPendingRight = false;
+                        ULONGLONG minInt = (wantFps >= 55) ? 15ULL : 30ULL;
+                        if (nowMs - shmLastPushMs >= minInt) {
+                            shmLastPushMs = nowMs;
+                            if (wantView == 0) {
+                                std::vector<uint8_t> buf;
+                                if (ReadEyeCropped(dev, ctx, eyeTex, (int)wantAsp, wantW, wantH, buf) &&
+                                    buf.size() == frameBytes) {
+                                    InterlockedIncrement(&shm->seq);
+                                    memcpy(shm->bgra, buf.data(), frameBytes);
+                                    shm->frameW = wantW;
+                                    shm->frameH = wantH;
+                                    shm->tickMs = GetTickCount64();
+                                    InterlockedIncrement(&shm->seq);
+                                }
+                            } else {
+                                if (ReadEyeCropped(dev, ctx, eyeTex, (int)wantAsp, wantW, wantH, shmLeftCache)) {
+                                    shmEyeW = wantW; shmEyeH = wantH; shmAspect = wantAsp;
+                                    shmPendingRight = true;
+                                }
+                            }
+                        }
+                    } else if (e == 1 && shmPendingRight) {
+                        shmPendingRight = false;
+                        std::vector<uint8_t> rightBuf;
+                        if (ReadEyeCropped(dev, ctx, eyeTex, (int)shmAspect, shmEyeW, shmEyeH, rightBuf)) {
+                            auto sbs = StitchSideBySide(shmLeftCache, rightBuf, shmEyeW, shmEyeH);
+                            if (sbs.size() <= kDeskRecMaxBytes) {
+                                InterlockedIncrement(&shm->seq);
+                                memcpy(shm->bgra, sbs.data(), sbs.size());
+                                shm->frameW = shmEyeW * 2;
+                                shm->frameH = shmEyeH;
+                                shm->tickMs = GetTickCount64();
+                                InterlockedIncrement(&shm->seq);
+                            }
+                        }
+                    }
+                }
+            } else {
+                shmPendingRight = false;
+            }
+        }
+
         // 2) 录屏
         if (!recording) return;
         if (e == 0) {
@@ -491,6 +563,8 @@ struct DmRecorder {
 
     void Destroy() {
         StopRecording();
+        if (shm) { UnmapViewOfFile(shm); shm = NULL; }
+        if (shmMap) { CloseHandle(shmMap); shmMap = NULL; }
         if (stg) { stg->Release(); stg = NULL; }
         if (hEvt) { CloseHandle(hEvt); hEvt = NULL; }
         if (csInit) { DeleteCriticalSection(&cs); csInit = false; }

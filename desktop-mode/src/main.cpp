@@ -1685,7 +1685,7 @@ static void RenderFrame(double dt) {
     //   再由畸变贴图采样缩到面板分辨率，等效 SSAA。显示分辨率变了会自动跟着变。
     float ssF = g_st.superres;
     if (ssF < 1.0f) ssF = 1.0f;
-    if (ssF > 2.0f) ssF = 2.0f;
+    if (ssF > 3.0f) ssF = 3.0f;
     uint32_t eyeW = (uint32_t)(perEyeW * ssF + 0.5f);
     uint32_t eyeH = (uint32_t)(perEyeH * ssF + 0.5f);
     if (!g_gfx.EnsureEyeTarget(eyeW, eyeH)) return;
@@ -2780,6 +2780,9 @@ static int RunDesktopMode() {
                             static bool oeReady = false;
                             static int  oeKey = -1;
                             static bool oeStill = true;
+                            static bool oeUnwrapInit = false;
+                            static double oePrevRawY = 0.0, oeUnwrapY = 0.0;
+                            static double oePrevRawR = 0.0, oeUnwrapR = 0.0;
                             int key = (int)(g_st.oeMinCutoff * 1000.0f) * 100000
                                     + (int)(g_st.oeMoveCutoff * 1000.0f) * 10
                                     + (int)(g_st.oeStillSpeed * 10.0f);
@@ -2789,7 +2792,12 @@ static int RunDesktopMode() {
                                 DmLog("防抖：静止截止=%.2fHz 转动截止=%.2fHz 静止阈值=%.1f°/s（迟滞 1.5×）",
                                       g_st.oeMinCutoff, g_st.oeMoveCutoff, g_st.oeStillSpeed);
                             }
-                            if (g_oeResetReq) { oeY.reset(); oeP.reset(); oeR.reset(); g_oeResetReq = false; oeStill = true; }
+                            if (g_oeResetReq) {
+                                oeY.reset(); oeP.reset(); oeR.reset();
+                                oeUnwrapInit = false;
+                                g_oeResetReq = false;
+                                oeStill = true;
+                            }
                             oeY.setFrequency(fq); oeP.setFrequency(fq); oeR.setFrequency(fq);
                             // 实测（头显戴好静止 60 秒）：角速度模长 均值 0.62、p99 2.15、最大 4.07 °/s
                             float spd = sqrtf(gyro[0] * gyro[0] + gyro[1] * gyro[1] + gyro[2] * gyro[2]) * 57.29578f;
@@ -2804,9 +2812,27 @@ static int RunDesktopMode() {
                             oeP.setParams(fq, mc, 0.0, 1.0);
                             oeR.setParams(fq, mc, 0.0, 1.0);
                             const double kRad2Deg = 57.29577951308232, kDeg2Rad = 0.017453292519943295;
-                            hy = (float)(oeY.filter(hy * kRad2Deg) * kDeg2Rad);
-                            hp = (float)(oeP.filter(hp * kRad2Deg) * kDeg2Rad);
-                            hr = (float)(oeR.filter(hr * kRad2Deg) * kDeg2Rad);
+                            auto wrapDeg180 = [](double d) {
+                                while (d > 180.0) d -= 360.0;
+                                while (d < -180.0) d += 360.0;
+                                return d;
+                            };
+                            double rawYDeg = hy * kRad2Deg;
+                            double rawPDeg = hp * kRad2Deg;
+                            double rawRDeg = hr * kRad2Deg;
+                            if (!oeUnwrapInit) {
+                                oeUnwrapInit = true;
+                                oePrevRawY = oeUnwrapY = rawYDeg;
+                                oePrevRawR = oeUnwrapR = rawRDeg;
+                            } else {
+                                oeUnwrapY += wrapDeg180(rawYDeg - oePrevRawY);
+                                oePrevRawY = rawYDeg;
+                                oeUnwrapR += wrapDeg180(rawRDeg - oePrevRawR);
+                                oePrevRawR = rawRDeg;
+                            }
+                            hy = WrapPi((float)(oeY.filter(oeUnwrapY) * kDeg2Rad));
+                            hp = (float)(oeP.filter(rawPDeg) * kDeg2Rad);
+                            hr = WrapPi((float)(oeR.filter(oeUnwrapR) * kDeg2Rad));
                         }
 
                         // 静止抖动抑制：连续死区（不是"冻结"）

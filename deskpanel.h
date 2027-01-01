@@ -128,7 +128,7 @@ static const DpSliderDef kDpSliders[] = {
     { L"大小",         L"×",  L"display", L"scale",        0.65,  1.45,  1.0,   1.0, 100, 2 },
     { L"曲面",         L"%",  L"display", L"curvature",    0.0, 100.0,  35.0,   1.0,   1, 0 },
     { L"不透明度",     L"%",  L"display", L"opacity",     10.0, 100.0, 100.0,  0.01,   1, 0 },
-    { L"画面超分",     L"×",  L"display", L"superres",     1.0,   2.0,   1.5,   1.0,  10, 1 },
+    { L"画面超分",     L"×",  L"display", L"superres",     1.0,   3.0,   1.5,   1.0,  10, 1 },
     { L"画面锐化",     L"%",  L"display", L"sharpness",    0.0, 100.0,  35.0,  0.01,   1, 0 },
     { L"跟随范围",     L"°",  L"mode",    L"follow_range", 8.0,  45.0,  20.0,   1.0,   1, 0 },
     { L"跟随延迟",     L"s",  L"mode",    L"settle",       0.0,   3.0,   1.0,   1.0,  10, 1 },
@@ -608,7 +608,6 @@ static void DpCreatePage(HWND parent) {
     SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"3DoF 手柄 (CF20)");
     SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"头手交互 (头瞄+手势)");
     DpAddCtrl(parent, L"BUTTON", L"手柄按键…",      BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_CTRLBIND, g_fontUi);
-    DpAddCtrl(parent, L"BUTTON", L"3DoF 手柄配对…", BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_CF20PAIR, g_fontUi);
 
     HWND chkShow = DpAddCtrl(parent, L"BUTTON", L"显示桌面", BS_AUTOCHECKBOX, IDC_DP_SHOW, g_fontUi);
     HWND chkHud  = DpAddCtrl(parent, L"BUTTON", L"监控面板", BS_AUTOCHECKBOX, IDC_DP_HUD, g_fontUi);
@@ -646,7 +645,7 @@ static void DpLayoutPage(HWND h, int contentX, int contentW, int H) {
     const int inP = 16;
 
     // 1) 投屏屏幕多选卡（2x2 网格 + 右上角：显示设置 / + 新建虚拟屏 / 移除虚拟屏 / 刷新）
-    int refW = 52, delW = 82, addW = 94, winW = 72, btnGap = 6;
+    int refW = 64, delW = 98, addW = 114, winW = 84, btnGap = 6;
     int rxBtn = l.monCard.right - inP - refW;
     SetWindowPos(GetDlgItem(h, IDC_DP_MONREF), NULL, rxBtn, l.monCard.top + 6, refW, 26, SWP_NOZORDER);
     rxBtn -= (delW + btnGap);
@@ -683,22 +682,21 @@ static void DpLayoutPage(HWND h, int contentX, int contentW, int H) {
     int ey = l.envCard.top + 42;
     SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 1), NULL, ex, ey + 4, 38, 20, SWP_NOZORDER);
     SetWindowPos(g_dpBgCombo,                           NULL, ex + 42, ey, 196, 260, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_BGPICK),          NULL, ex + 246, ey - 1, 108, 26, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_SHOW),            NULL, ex + 372, ey + 2, 92, 22, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_HUD),             NULL, ex + 472, ey + 2, 92, 22, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_BGPICK),          NULL, ex + 246, ey - 1, 114, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_SHOW),            NULL, ex + 372, ey + 2, 96, 22, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HUD),             NULL, ex + 476, ey + 2, 96, 22, SWP_NOZORDER);
 
     int r2y = ey + 30;
     SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 2), NULL, ex, r2y + 4, 38, 20, SWP_NOZORDER);
     SetWindowPos(GetDlgItem(h, IDC_DP_S3D),             NULL, ex + 42, r2y, 196, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 3), NULL, ex + 250, r2y + 4, 38, 20, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_FOLLOW),          NULL, ex + 292, r2y, 168, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_AUTOREZERO),      NULL, ex + 472, r2y + 2, 130, 22, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 3), NULL, ex + 248, r2y + 4, 38, 20, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_FOLLOW),          NULL, ex + 290, r2y, 166, 200, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_AUTOREZERO),      NULL, ex + 468, r2y + 2, 160, 22, SWP_NOZORDER);
 
     int r2by = r2y + 30;
     SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 5), NULL, ex, r2by + 4, 38, 20, SWP_NOZORDER);
     SetWindowPos(GetDlgItem(h, IDC_DP_HANDMODE),        NULL, ex + 42, r2by, 196, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_CTRLBIND),        NULL, ex + 246, r2by - 1, 96, 26, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_CF20PAIR),        NULL, ex + 350, r2by - 1, 118, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_CTRLBIND),        NULL, ex + 246, r2by - 1, 114, 26, SWP_NOZORDER);
 
     int r3y = r2by + 30;
     for (int i = 6; i <= 7; i++) {
@@ -710,10 +708,10 @@ static void DpLayoutPage(HWND h, int contentX, int contentW, int H) {
     }
 
     int r4y = l.envCard.bottom - 36;
-    SetWindowPos(GetDlgItem(h, IDC_DP_ZERO),   NULL, ex,       r4y, 92, 30, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_HKEDIT), NULL, ex + 102, r4y, 126, 30, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_ZERO),   NULL, ex,       r4y, 102, 30, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HKEDIT), NULL, ex + 112, r4y, 142, 30, SWP_NOZORDER);
     if (g_dpDragHint) {
-        SetWindowPos(g_dpDragHint, NULL, ex + 240, r4y + 6, contentW - inP * 2 - 240, 20, SWP_NOZORDER);
+        SetWindowPos(g_dpDragHint, NULL, ex + 264, r4y + 6, contentW - inP * 2 - 264, 20, SWP_NOZORDER);
     }
 }
 
@@ -721,9 +719,7 @@ static void DpSyncHandModeButtons(HWND h) {
     if (!g_dpPageVisible) return;
     int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
     HWND hBind = GetDlgItem(h, IDC_DP_CTRLBIND);
-    HWND hPair = GetDlgItem(h, IDC_DP_CF20PAIR);
     if (hBind) ShowWindow(hBind, (sel == 1 || sel == 2) ? SW_SHOW : SW_HIDE);
-    if (hPair) ShowWindow(hPair, (sel == 2) ? SW_SHOW : SW_HIDE);
 }
 
 static void DpSyncHandModeSelection(HWND h) {
@@ -749,8 +745,11 @@ static void DpShowPage(HWND h, bool show) {
         if (g_dpCtrls[i]) ShowWindow(g_dpCtrls[i], cmd);
     }
     if (show) {
-        DpRefreshMonitorChecks(h);
-        DpSyncBgSelection();
+        // 切页时不重复枚举 DXGI/磁盘目录（避免卡顿）；仅轻量同步当前已加载控件的显隐
+        for (int i = 0; i < kDpMaxMonChecks; i++) {
+            if (g_dpMonChecks[i]) ShowWindow(g_dpMonChecks[i], (i < (int)g_dpMonitors.size()) ? SW_SHOW : SW_HIDE);
+        }
+        if (g_dpMonEmptyLbl) ShowWindow(g_dpMonEmptyLbl, g_dpMonitors.empty() ? SW_SHOW : SW_HIDE);
         DpRefreshFollowSliders(h);
         DpSyncHandModeButtons(h);
     }
@@ -1277,8 +1276,8 @@ static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH) {
     mk(L"STATIC", L"×", SS_CENTER, 188, 58, 20, 20, 0);
     st.edH = mk(L"EDIT", bh, WS_BORDER | ES_NUMBER | ES_CENTER, 212, 54, 88, 24, 3003);
     mk(L"STATIC", L"注：若虚拟驱动不支持该自定义尺寸，将自动匹配最接近分辨率。", SS_LEFT, 18, 88, 294, 30, 0);
-    mk(L"BUTTON", L"确定创建", BS_DEFPUSHBUTTON, 134, 126, 86, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    228, 126, 82, 28, IDCANCEL);
+    mk(L"BUTTON", L"确定创建", BS_DEFPUSHBUTTON, 118, 126, 100, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    226, 126, 88,  28, IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1403,9 +1402,9 @@ static void DpShowRemoveVirtualDialog(HWND owner) {
         st.checks.push_back(chk);
     }
     int by = 56 + (int)st.items.size() * 28;
-    mk(L"BUTTON", L"全选",     BS_PUSHBUTTON,    18,  by, 68, 28, 3101);
-    mk(L"BUTTON", L"确认移除", BS_DEFPUSHBUTTON, 178, by, 88, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    274, by, 82, 28, IDCANCEL);
+    mk(L"BUTTON", L"全选",     BS_PUSHBUTTON,    18,  by, 78,  28, 3101);
+    mk(L"BUTTON", L"确认移除", BS_DEFPUSHBUTTON, 162, by, 100, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    270, by, 88,  28, IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1676,9 +1675,9 @@ static void DpShowCtrlBindDialog(HWND owner) {
     }
 
     int by = H - 72;
-    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 84, 28, 3201);
-    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 236, by, 84, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    328, by, 84, 28, IDCANCEL);
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 98, 28, 3201);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 228, by, 88, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    324, by, 88, 28, IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1799,9 +1798,9 @@ static void DpShowCf20BindDialog(HWND owner) {
     }
 
     int by = H - 72;
-    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 84, 28, 3251);
-    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 236, by, 84, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    328, by, 84, 28, IDCANCEL);
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 98, 28, 3251);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 228, by, 88, 28, IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    324, by, 88, 28, IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1964,21 +1963,21 @@ static void DpShowCf20PairDialog(HWND owner) {
 
     mk(L"STATIC", L"目标 MAC：", SS_LEFT, 16, 224, 72, 20, 0);
     st.editMac = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                 90, 220, 210, 24, dlg, (HMENU)3305, NULL, NULL);
+                                 90, 220, 180, 24, dlg, (HMENU)3305, NULL, NULL);
     SendMessageW(st.editMac, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
     wchar_t curMac[64] = {0};
     GetPrivateProfileStringW(L"cf20", L"target_mac", L"", curMac, 64, g_dpIni.c_str());
     SetWindowTextW(st.editMac, curMac);
-    mk(L"BUTTON", L"清除绑定", BS_PUSHBUTTON, 308, 219, 76, 26, 3304);
-    mk(L"BUTTON", L"扫描蓝牙", BS_PUSHBUTTON, 390, 219, 74, 26, 3301);
+    mk(L"BUTTON", L"清除绑定", BS_PUSHBUTTON, 276, 219, 92, 26, 3304);
+    mk(L"BUTTON", L"扫描蓝牙", BS_PUSHBUTTON, 374, 219, 92, 26, 3301);
 
     st.lblStatus = mk(L"STATIC", L"提示：先启动桌面模式并按住手柄电源/Home 键唤醒，再点击「扫描蓝牙」。",
                       SS_LEFT, 16, 254, W - 32, 32, 0);
     SendMessageW(st.lblStatus, WM_SETFONT, (WPARAM)g_fontSub, TRUE);
 
     int by = H - 72;
-    mk(L"BUTTON", L"绑定并连接", BS_DEFPUSHBUTTON, 266, by, 104, 28, 3303);
-    mk(L"BUTTON", L"关闭",       BS_PUSHBUTTON,    378, by, 86,  28, IDCANCEL);
+    mk(L"BUTTON", L"绑定并连接", BS_DEFPUSHBUTTON, 248, by, 118, 28, 3303);
+    mk(L"BUTTON", L"关闭",       BS_PUSHBUTTON,    374, by, 92,  28, IDCANCEL);
 
     // 打开时自动触发一次扫描
     WritePrivateProfileStringW(L"debug", L"cmd", L"cf20_scan", g_dpIni.c_str());

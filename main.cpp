@@ -29,10 +29,11 @@
 #include <commctrl.h>
 #include "sha256.h"
 #include "ctrl_telemetry.h"
+#include "cf20_autopair.h"
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.2";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.4";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -91,9 +92,10 @@ static bool Rename(const std::wstring& a, const std::wstring& b) {
 
 // ---------------------------------------------------------------- 环境路径
 static std::wstring BaseDir() {
-    // 优先用"我们自己所在的目录"：安装后驱动就在 <安装目录>\steamVRDriver\huaweiVR\bin\win64
+    // 优先用"我们自己所在的目录"：安装后驱动/补丁都在 <安装目录>
     if (FileExists(ExeDir() + L"\\steamVRDriver\\huaweiVR\\bin\\win64\\driver_huaweiVR_real.dll") ||
-        FileExists(ExeDir() + L"\\steamVRDriver\\huaweiVR\\bin\\win64\\driver_huaweiVR.dll"))
+        FileExists(ExeDir() + L"\\steamVRDriver\\huaweiVR\\bin\\win64\\driver_huaweiVR.dll") ||
+        FileExists(ExeDir() + L"\\patch\\driver_huaweiVR.dll"))
         return ExeDir();
     // 退路：原版助手留下的注册表 / 默认路径
     std::wstring p = ReadRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"Path", L"");
@@ -170,6 +172,52 @@ static std::wstring OpenVrPaths() {
     if (!SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, buf))) return L"";
     return std::wstring(buf) + L"\\openvr\\openvrpaths.vrpath";
 }
+static std::wstring OpenVrPathArrayFirst(const wchar_t* fieldName) {
+    FILE* f = _wfopen(OpenVrPaths().c_str(), L"rb");
+    if (!f) return L"";
+    std::string s; char b[8192]; size_t n;
+    while ((n = fread(b, 1, sizeof(b), f)) > 0) s.append(b, n);
+    fclose(f);
+    if (s.empty()) return L"";
+    int wl = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), NULL, 0);
+    std::wstring w(wl, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], wl);
+    std::wstring needle = std::wstring(L"\"") + fieldName + L"\"";
+    size_t k = w.find(needle);
+    if (k == std::wstring::npos) return L"";
+    size_t lb = w.find(L'[', k);
+    size_t q0 = (lb == std::wstring::npos) ? std::wstring::npos : w.find(L'"', lb + 1);
+    size_t q1 = (q0 == std::wstring::npos) ? std::wstring::npos : w.find(L'"', q0 + 1);
+    if (q0 == std::wstring::npos || q1 == std::wstring::npos) return L"";
+    std::wstring raw = w.substr(q0 + 1, q1 - q0 - 1), out;
+    for (size_t i = 0; i < raw.size(); i++) {
+        if (raw[i] == L'\\' && i + 1 < raw.size() && raw[i + 1] == L'\\') { out += L'\\'; i++; }
+        else out += raw[i];
+    }
+    return out;
+}
+static std::wstring SteamVrConfigDir() {
+    std::wstring c = OpenVrPathArrayFirst(L"config");
+    if (!c.empty() && GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) return c;
+    std::wstring sp = ReadRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\Valve\\Steam", L"SteamPath", L"");
+    if (!sp.empty()) {
+        for (auto& ch : sp) if (ch == L'/') ch = L'\\';
+        std::wstring cand = sp + L"\\config";
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    return SteamVRDir() + L"\\..\\..\\..\\config";
+}
+static std::wstring SteamVrLogDir() {
+    std::wstring l = OpenVrPathArrayFirst(L"log");
+    if (!l.empty() && GetFileAttributesW(l.c_str()) != INVALID_FILE_ATTRIBUTES) return l;
+    std::wstring sp = ReadRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\Valve\\Steam", L"SteamPath", L"");
+    if (!sp.empty()) {
+        for (auto& ch : sp) if (ch == L'/') ch = L'\\';
+        std::wstring cand = sp + L"\\logs";
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    return SteamVRDir() + L"\\..\\..\\..\\logs";
+}
 
 // ---------------------------------------------------------------- 驱动注册 / 注销（原生实现）
 // 旧版是靠 register.ps1 + "1-注册驱动(管理员).cmd"：里面有个 pause，安装器又是隐藏等待，
@@ -208,17 +256,26 @@ static bool VrPathRegRun(const std::wstring& steamvr, const std::wstring& drv, c
 static std::wstring JsonEscape(const std::wstring& s) {
     std::wstring o; for (wchar_t c : s) { if (c == L'\\') o += L"\\\\"; else o += c; } return o;
 }
+static int RemoveForeignDriverRegs(const std::wstring& keepDir);
+static std::wstring OfficialDir();
+static void SaveOfficialDir(const std::wstring& d);
 static void RegisterDriver(bool unregister, std::wstring& msg) {
     const std::wstring drv = BaseDir() + L"\\steamVRDriver\\huaweiVR";
     const std::wstring steamvr = SteamVRDir();
     const bool hasVr = FileExists(steamvr + L"\\bin\\win64\\vrmonitor.exe");
+    if (!unregister) {
+        // 先记住官方助手目录，再覆盖注册表与清理 openvrpaths.vrpath，避免切回原厂时丢失路径
+        std::wstring off = OfficialDir();
+        if (!off.empty()) SaveOfficialDir(off);
+    }
     std::wstring r;
     bool done = false;
     if (hasVr) {
         if (unregister) {
             done = VrPathRegRun(steamvr, drv, L"removedriver", r);
         } else {
-            VrPathRegRun(steamvr, drv, L"removedriver", r);          // 先删掉旧的，避免重复登记
+            RemoveForeignDriverRegs(BaseDir());                      // 先清掉官方/冲突登记，避免排在前面顶掉我们
+            VrPathRegRun(steamvr, drv, L"removedriver", r);          // 再删掉旧的，避免重复登记
             done = VrPathRegRun(steamvr, drv, L"adddriver", r);
         }
     }
@@ -340,8 +397,10 @@ static bool DriverRegistered() {
 }
 
 // ---------------------------------------------------------------- 进程
+// 注意顺序：必须先结束 vrmonitor.exe / vrstartup.exe，再结束 vrserver.exe 等核心进程，
+// 否则 vrmonitor 检测到 vrserver 退出后会触发自动重启循环。
 static const wchar_t* kSteamVrProcs[] = {
-    L"vrserver.exe", L"vrmonitor.exe", L"vrcompositor.exe", L"vrdashboard.exe", L"vrwebhelper.exe"
+    L"vrmonitor.exe", L"vrstartup.exe", L"vrdashboard.exe", L"vrcompositor.exe", L"vrserver.exe", L"vrwebhelper.exe"
 };
 static std::vector<DWORD> FindProcs(const wchar_t* name) {
     std::vector<DWORD> out;
@@ -365,14 +424,18 @@ static bool SteamVrRunning(bool* elevatedFail = nullptr) {
 }
 static bool KillSteamVr(std::wstring& report) {
     bool ok = true;
-    for (auto* n : kSteamVrProcs) {
+    for (size_t idx = 0; idx < _countof(kSteamVrProcs); ++idx) {
+        const wchar_t* n = kSteamVrProcs[idx];
+        bool killedAny = false;
         for (DWORD pid : FindProcs(n)) {
             HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
             if (!h) { report += Fmt(L"  无法结束 %s (PID %lu)：权限不足（它由管理员/助手启动）\n", n, pid); ok = false; continue; }
-            if (TerminateProcess(h, 0)) report += Fmt(L"  已结束 %s (PID %lu)\n", n, pid);
+            if (TerminateProcess(h, 0)) { report += Fmt(L"  已结束 %s (PID %lu)\n", n, pid); killedAny = true; }
             else { report += Fmt(L"  结束 %s 失败\n", n); ok = false; }
             CloseHandle(h);
         }
+        // 结束 vrmonitor/vrstartup 后短暂等待，确保它们彻底退出后再结束 vrserver，避免反复拉起
+        if (killedAny && idx <= 1) Sleep(150);
     }
     return ok;
 }
@@ -387,6 +450,7 @@ static bool HasNvidiaDriver() {
 }
 static std::wstring ClientIni();
 static std::wstring PathCamIni();
+static bool HvFindGlassesDisplay(std::wstring* devOut = NULL, int* wOut = NULL, int* hOut = NULL);
 static bool HvEnsureGlassesDisplay(std::wstring& outLog);
 static int GetAmdVrMode() {
     int v = GetPrivateProfileIntW(L"general", L"amd_vr_mode", 0, ClientIni().c_str());
@@ -450,27 +514,109 @@ static void ApplyGpuVrMode(bool ensureDisplayForExtended, std::wstring& note) {
             std::wstring dispNote;
             HvEnsureGlassesDisplay(dispNote);
         }
-        note = L"非 N 卡模式（方案A：扩展模式）" + (dmNote.empty() ? L"" : (L" — " + dmNote));
+        note = L"SteamVR 非 N 卡兼容模式（方案 A：扩展模式）" + (dmNote.empty() ? L"" : (L" — " + dmNote));
     } else {
         std::wstring dmNote;
         SetSteamVrDirectMode(true, dmNote);
-        note = L"非 N 卡模式（方案B：实验性原生直连）" + (dmNote.empty() ? L"" : (L" — " + dmNote));
+        note = L"SteamVR 非 N 卡兼容模式（方案 B：实验性原生直连，性能更优）" + (dmNote.empty() ? L"" : (L" — " + dmNote));
     }
 }
+static int RemoveForeignDriverRegs(const std::wstring& keepDir);
+static bool EnsureSteamVrDriverEnabled(std::wstring& note) {
+    std::wstring p = SteamVrConfigDir() + L"\\steamvr.vrsettings";
+    FILE* f = _wfopen(p.c_str(), L"rb");
+    if (!f) return false;
+    std::string text; char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+    fclose(f);
+    size_t k = text.find("\"driver_huaweiVR\"");
+    if (k == std::string::npos) return false;
+    size_t b = text.find('{', k);
+    size_t e = (b == std::string::npos) ? std::string::npos : text.find('}', b);
+    if (b == std::string::npos || e == std::string::npos) return false;
+    std::string block = text.substr(b, e - b + 1);
+    bool changed = false;
+    // 解除 SteamVR 安全模式对 driver_huaweiVR 的静默拦截，并确保 enable=true
+    auto flipBool = [&](const char* key, const char* fromVal, const char* toVal) {
+        size_t pos = block.find(key);
+        if (pos == std::string::npos) return;
+        size_t col = block.find(':', pos);
+        if (col == std::string::npos) return;
+        size_t val = block.find(fromVal, col);
+        size_t nl  = block.find('\n', col);
+        if (val != std::string::npos && (nl == std::string::npos || val < nl)) {
+            block.replace(val, strlen(fromVal), toVal);
+            changed = true;
+        }
+    };
+    flipBool("\"blocked_by_safe_mode\"", "true", "false");
+    flipBool("\"enable\"", "false", "true");
+    if (!changed) return false;
+    text.replace(b, e - b + 1, block);
+    FILE* o = _wfopen(p.c_str(), L"wb");
+    if (!o) return false;
+    fwrite(text.data(), 1, text.size(), o);
+    fclose(o);
+    note = L"已解除 SteamVR 安全模式拦截并启用 driver_huaweiVR";
+    return true;
+}
+static bool EnsureOfficialDriverExtracted(std::wstring* noteOut = nullptr);
+static void OpenXrStopClient();
+static void StopHuaweiOpenXr();
+static bool OpenXrRestoreSteamVrRuntimeEx(std::wstring* outJsonPath, bool* outChanged);
+static bool OpenXrRestoreSteamVrRuntime(std::wstring* outJsonPath = nullptr);
+static bool OpenXrActivateSteamVr(std::wstring* note = nullptr);
+static bool OpenXrLaunchNonElevated(const std::wstring& exe, const std::wstring& args,
+                                    const std::wstring& workDir, bool hidden);
 static bool StartSteamVr(std::wstring& report) {
+    EnsureOfficialDriverExtracted(nullptr);
     if (!FileExists(DriverDir() + L"\\driver_huaweiVR_real.dll")) {
-        report = L"当前不是补丁模式：请用官方助手启动，或到「高级设置」切换到补丁模式后再启动。";
+        report = L"当前不是补丁模式：请用官方助手启动，或到「设备与驱动」切换到补丁模式后再启动。";
         return false;
     }
-    std::wstring exe = SteamVRDir() + L"\\bin\\win64\\vrmonitor.exe";
+    std::wstring svDir = SteamVRDir();
+    std::wstring exe = svDir + L"\\bin\\win64\\vrmonitor.exe";
     if (!FileExists(exe)) { report = L"找不到 SteamVR (vrmonitor.exe)：\n" + exe; return false; }
+
+    // 启动 SteamVR 前停止 Huawei OpenXR 待命服务，并恢复 SteamVR OpenXR ActiveRuntime
+    OpenXrStopClient();
+    std::wstring oxrJson;
+    bool oxrRestored = false;
+    bool oxrOk = OpenXrRestoreSteamVrRuntimeEx(&oxrJson, &oxrRestored);
+
+    // 跨机自愈：每次启动前同步当前用户注册表 + 确认驱动已登记（解决管理员安装与普通用户配置错位、先装本软件后装 SteamVR、以及安全模式静默拦截）
+    {
+        const std::wstring k = L"SOFTWARE\\HuaweiPCVRAssistant";
+        RegWriteStr(HKEY_CURRENT_USER, k, L"Path", BaseDir());
+        RegWriteStr(HKEY_CURRENT_USER, k, L"SteamVRInstalledPath", svDir);
+        RegWriteStr(HKEY_CURRENT_USER, k, L"SteamVrFirstRunningStatus", L"TRUE");
+        RegWriteStr(HKEY_CURRENT_USER, k, L"XmlStatus",  L"true");
+        RegWriteStr(HKEY_CURRENT_USER, k, L"GetXmlData", L"true");
+    }
+    if (!DriverRegistered()) {
+        std::wstring regMsg;
+        RegisterDriver(false, regMsg);
+    }
+    RemoveForeignDriverRegs(BaseDir());
+    std::wstring safeNote;
+    EnsureSteamVrDriverEnabled(safeNote);
+
     std::wstring gpuNote;
     ApplyGpuVrMode(true, gpuNote);
-    HINSTANCE r = ShellExecuteW(NULL, L"open", exe.c_str(), NULL, SteamVRDir().c_str(), SW_SHOWNORMAL);
-    if ((INT_PTR)r <= 32) { report = Fmt(L"启动 SteamVR 失败（err=%lld）", (long long)(INT_PTR)r); return false; }
-    report = HasNvidiaDriver()
+    if (!OpenXrLaunchNonElevated(exe, L"", svDir, false)) {
+        report = L"启动 SteamVR 失败";
+        return false;
+    }
+    bool hasVc = (SearchPathW(NULL, L"VCRUNTIME140.dll", NULL, 0, NULL, NULL) != 0) &&
+                 (SearchPathW(NULL, L"MSVCP140.dll", NULL, 0, NULL, NULL) != 0);
+    std::wstring extra;
+    if (oxrRestored) extra += L"（已自动恢复 SteamVR OpenXR 运行时）";
+    else if (!oxrOk && !oxrJson.empty()) extra += L"（恢复 SteamVR OpenXR 运行时失败，请以管理员身份运行）";
+    if (!safeNote.empty()) extra += L"（" + safeNote + L"）";
+    if (!hasVc) extra += L"  [警告：系统缺少 VC++ 2015-2022 x64 运行库，3DoF 姿态可能无法加载]";
+    report = (HasNvidiaDriver()
         ? L"已请求启动 SteamVR（约 20 秒后就绪）"
-        : (L"已请求启动 SteamVR — " + gpuNote);
+        : (L"已请求启动 SteamVR — " + gpuNote)) + extra;
     return true;
 }
 
@@ -592,14 +738,56 @@ static void RegisteredDriverDirs(std::vector<std::wstring>& out) {
         pos = q1 + 1;
     }
 }
-// 判断某一行是不是"非本程序"的驱动登记（nolo / 官方华为助手 / huaweiVR）
+// 从 openvrpaths.vrpath 的单行提取并反转义引号内的目录路径
+static std::wstring ExtractQuotedPathFromVrLine(const std::wstring& line) {
+    size_t q0 = line.find(L'"');
+    if (q0 == std::wstring::npos) return L"";
+    size_t q1 = line.find(L'"', q0 + 1);
+    if (q1 == std::wstring::npos || q1 <= q0 + 1) return L"";
+    std::wstring raw = line.substr(q0 + 1, q1 - q0 - 1);
+    std::wstring out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == L'\\' && i + 1 < raw.size() && raw[i + 1] == L'\\') {
+            out += L'\\';
+            ++i;
+        } else {
+            out += raw[i];
+        }
+    }
+    return out;
+}
+// 检查指定外部驱动目录是否包含竞争性的 huaweiVR 驱动（兼容 Steam 商店版 "HUAWEI VR Glass 6DoF Driver" 等任意目录名）
+static bool DirHostsHuaweiVrDriver(const std::wstring& dir) {
+    if (dir.size() < 4 || dir[1] != L':') return false;
+    if (FileExists(dir + L"\\bin\\win64\\driver_huaweiVR.dll")) return true;
+    std::wstring mf = dir + L"\\driver.vrdrivermanifest";
+    FILE* f = _wfopen(mf.c_str(), L"rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    std::string s(buf, n);
+    for (size_t i = 0; i < s.size(); ++i) s[i] = (char)tolower((unsigned char)s[i]);
+    return s.find("\"huaweivr\"") != std::string::npos;
+}
+// 判断某一行是不是"非本程序"的驱动登记（nolo / 官方华为助手 / Steam 6DoF Driver / 任意 huaweiVR 驱动）
 static bool IsForeignDriverLine(const std::wstring& line) {
     std::wstring l;
     for (size_t i = 0; i < line.size(); i++) l += (wchar_t)towlower(line[i]);
-    return l.find(L"huaweivr") != std::wstring::npos
+    if (l.find(L"huaweivr") != std::wstring::npos
+        || l.find(L"huawei vr") != std::wstring::npos
+        || l.find(L"vr glass")  != std::wstring::npos
+        || l.find(L"6dof driver") != std::wstring::npos
         || l.find(L"nolo")     != std::wstring::npos
         || l.find(L"hwpcvr")   != std::wstring::npos
-        || l.find(L"pcvrassistant") != std::wstring::npos;
+        || l.find(L"pcvrassistant") != std::wstring::npos) {
+        return true;
+    }
+    std::wstring dir = ExtractQuotedPathFromVrLine(line);
+    if (!dir.empty() && DirHostsHuaweiVrDriver(dir)) return true;
+    return false;
 }
 static int RemoveForeignDriverRegs(const std::wstring& keepDir) {
     std::wstring w = ReadOpenVrPathsText();
@@ -614,13 +802,18 @@ static int RemoveForeignDriverRegs(const std::wstring& keepDir) {
     }
     std::vector<std::wstring> keep;
     int removed = 0;
-    std::wstring keepEsc;
+    std::wstring keepEsc, keepLow, keepEscLow;
     for (size_t k = 0; k < keepDir.size(); k++) {
         if (keepDir[k] == L'\\') keepEsc += L"\\\\"; else keepEsc += keepDir[k];
     }
+    for (size_t k = 0; k < keepDir.size(); k++) keepLow += (wchar_t)towlower(keepDir[k]);
+    for (size_t k = 0; k < keepEsc.size(); k++) keepEscLow += (wchar_t)towlower(keepEsc[k]);
     for (size_t i = 0; i < lines.size(); i++) {
         const std::wstring& L = lines[i];
-        bool isOur = L.find(keepEsc) != std::wstring::npos || L.find(keepDir) != std::wstring::npos;
+        std::wstring lLow;
+        for (size_t k = 0; k < L.size(); k++) lLow += (wchar_t)towlower(L[k]);
+        bool isOur = (!keepEscLow.empty() && lLow.find(keepEscLow) != std::wstring::npos)
+                  || (!keepLow.empty() && lLow.find(keepLow) != std::wstring::npos);
         if (!isOur && IsForeignDriverLine(L)) { removed++; continue; }
         keep.push_back(L);
     }
@@ -685,7 +878,151 @@ static std::wstring OfficialDir() {
         std::wstring root = dirs[i].substr(0, k);
         if (_wcsicmp(root.c_str(), BaseDir().c_str()) != 0) return root;
     }
+    // 兜底：扫描各固定盘常见官方助手安装目录，防止注册表和 vrpath 覆盖后找不到原厂目录
+    wchar_t drives[256] = {0};
+    DWORD dn = GetLogicalDriveStringsW(255, drives);
+    for (wchar_t* d = drives; dn && *d; d += wcslen(d) + 1) {
+        if (GetDriveTypeW(d) != DRIVE_FIXED) continue;
+        const wchar_t* subs[] = { L"Program Files\\HwPCVR Assistant", L"Program Files (x86)\\HwPCVR Assistant", L"Program\\HwPCVR Assistant" };
+        for (int s = 0; s < 3; s++) {
+            std::wstring cand = std::wstring(d) + subs[s];
+            if (_wcsicmp(cand.c_str(), BaseDir().c_str()) == 0) continue;
+            if (FileExists(cand + L"\\HwPCVRAssistant.exe") ||
+                FileExists(cand + L"\\HwPCVRAssistant.exe.disabled") ||
+                FileExists(cand + L"\\steamVRDriver\\huaweiVR\\bin\\win64\\driver_huaweiVR.dll")) {
+                return cand;
+            }
+        }
+    }
     return L"";
+}
+
+// ---------------- 合规运行时提取：从 Steam 6DoF 驱动（优先）或华为官方助手提取原厂驱动 ----------------
+static std::wstring FindSteam6DofDriverDir() {
+    std::vector<std::wstring> steamRoots;
+    auto addRoot = [&](const std::wstring& p) {
+        if (p.empty()) return;
+        std::wstring s = p;
+        for (wchar_t& c : s) if (c == L'/') c = L'\\';
+        while (!s.empty() && s.back() == L'\\') s.pop_back();
+        if (!s.empty()) steamRoots.push_back(s);
+    };
+    addRoot(ReadRegStr(HKEY_CURRENT_USER,  L"SOFTWARE\\Valve\\Steam", L"SteamPath", L""));
+    addRoot(ReadRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam", L"InstallPath", L""));
+    addRoot(ReadRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", L""));
+
+    std::vector<std::wstring> libs = steamRoots;
+    for (const auto& sr : steamRoots) {
+        std::wstring vdf = sr + L"\\steamapps\\libraryfolders.vdf";
+        FILE* f = _wfopen(vdf.c_str(), L"rb");
+        if (!f) continue;
+        std::string text; char b[4096]; size_t n;
+        while ((n = fread(b, 1, sizeof(b), f)) > 0) text.append(b, n);
+        fclose(f);
+        size_t pos = 0;
+        while ((pos = text.find("\"path\"", pos)) != std::string::npos) {
+            pos += 6;
+            size_t q0 = text.find('"', pos);
+            if (q0 == std::string::npos) break;
+            size_t q1 = text.find('"', q0 + 1);
+            if (q1 == std::string::npos) break;
+            std::string raw = text.substr(q0 + 1, q1 - q0 - 1);
+            pos = q1 + 1;
+            int wl = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), NULL, 0);
+            std::wstring w(wl, 0);
+            if (wl > 0) MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), &w[0], wl);
+            std::wstring unesc;
+            for (size_t i = 0; i < w.size(); i++) {
+                if (w[i] == L'\\' && i + 1 < w.size() && w[i + 1] == L'\\') { unesc += L'\\'; i++; }
+                else if (w[i] == L'/') unesc += L'\\';
+                else unesc += w[i];
+            }
+            while (!unesc.empty() && unesc.back() == L'\\') unesc.pop_back();
+            if (!unesc.empty()) libs.push_back(unesc);
+        }
+    }
+    for (const auto& lib : libs) {
+        std::wstring base = lib + L"\\steamapps\\common\\HUAWEI VR Glass 6DoF Driver";
+        if (FileExists(base + L"\\bin\\win64\\driver_huaweiVR.dll")) return base;
+        if (FileExists(base + L"\\huaweiVR\\bin\\win64\\driver_huaweiVR.dll")) return base + L"\\huaweiVR";
+        if (FileExists(base + L"\\steamVRDriver\\huaweiVR\\bin\\win64\\driver_huaweiVR.dll")) return base + L"\\steamVRDriver\\huaweiVR";
+    }
+    return L"";
+}
+
+static std::wstring FindOfficialDriverSourceDir(std::wstring* sourceLabel = nullptr) {
+    std::wstring steamDrv = FindSteam6DofDriverDir();
+    if (!steamDrv.empty()) {
+        if (sourceLabel) *sourceLabel = L"Steam 6DoF 驱动";
+        return steamDrv;
+    }
+    std::wstring off = OfficialDir();
+    if (!off.empty()) {
+        std::wstring d = off + L"\\steamVRDriver\\huaweiVR";
+        if (FileExists(d + L"\\bin\\win64\\driver_huaweiVR.dll")) {
+            if (sourceLabel) *sourceLabel = L"华为官方助手";
+            return d;
+        }
+    }
+    return L"";
+}
+
+static void CopyOfficialDriverTree(const std::wstring& srcDir, const std::wstring& dstDir, bool hasRealBackup) {
+    SHCreateDirectoryExW(NULL, dstDir.c_str(), NULL);
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW((srcDir + L"\\*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring s = srcDir + L"\\" + fd.cFileName;
+        std::wstring d = dstDir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // 保留我们自制的磨砂黑 3DoF 手柄模型目录，不被官方覆盖
+            if (_wcsicmp(fd.cFileName, L"huawei_controller_3dof") == 0) continue;
+            CopyOfficialDriverTree(s, d, hasRealBackup);
+        } else {
+            // 若已有原厂备份（补丁模式），不覆盖当前代理 driver_huaweiVR.dll
+            if (_wcsicmp(fd.cFileName, L"driver_huaweiVR.dll") == 0 && hasRealBackup) continue;
+            // 已有同文件时，非 DLL/JSON 可跳过避免覆盖用户姿态文件；若目标不存在则复制
+            if (!FileExists(d)) {
+                CopyFileW(s.c_str(), d.c_str(), FALSE);
+            }
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+static bool EnsureOfficialDriverExtracted(std::wstring* noteOut) {
+    std::wstring dstRoot = ExeDir() + L"\\steamVRDriver\\huaweiVR";
+    std::wstring dstBin  = dstRoot + L"\\bin\\win64";
+    bool hasReal = FileExists(dstBin + L"\\driver_huaweiVR_real.dll");
+    bool hasMain = FileExists(dstBin + L"\\driver_huaweiVR.dll");
+    bool hasCore = FileExists(dstBin + L"\\Hmd.dll") && FileExists(dstBin + L"\\VR6DOF.dll") && FileExists(dstRoot + L"\\driver.vrdrivermanifest");
+    if (hasCore && (hasReal || hasMain)) {
+        return true;
+    }
+    std::wstring srcLabel;
+    std::wstring srcRoot = FindOfficialDriverSourceDir(&srcLabel);
+    if (srcRoot.empty()) {
+        if (noteOut) *noteOut = L"未检测到官方华为驱动组件（请先安装 Steam 6DoF 驱动或华为官方助手）。";
+        return false;
+    }
+    CopyOfficialDriverTree(srcRoot, dstRoot, hasReal);
+    // 同步备份工厂手柄 JSON 到 pose_factory，供切回原厂时还原
+    std::wstring pfDir = ExeDir() + L"\\pose_factory";
+    SHCreateDirectoryExW(NULL, pfDir.c_str(), NULL);
+    std::wstring srcL = srcRoot + L"\\resources\\rendermodels\\huawei_controller_left\\huawei_controller_left.json";
+    std::wstring srcR = srcRoot + L"\\resources\\rendermodels\\huawei_controller_right\\huawei_controller_right.json";
+    if (FileExists(srcL) && !FileExists(pfDir + L"\\huawei_controller_left.json"))
+        CopyFileW(srcL.c_str(), (pfDir + L"\\huawei_controller_left.json").c_str(), FALSE);
+    if (FileExists(srcR) && !FileExists(pfDir + L"\\huawei_controller_right.json"))
+        CopyFileW(srcR.c_str(), (pfDir + L"\\huawei_controller_right.json").c_str(), FALSE);
+
+    bool ok = FileExists(dstBin + L"\\Hmd.dll") && (FileExists(dstBin + L"\\driver_huaweiVR.dll") || FileExists(dstBin + L"\\driver_huaweiVR_real.dll"));
+    if (noteOut) {
+        *noteOut = ok ? (L"已从" + srcLabel + L"提取原厂驱动组件") : L"从官方组件提取驱动文件失败（请检查目录权限）。";
+    }
+    return ok;
 }
 static std::wstring AssistantDir() {
     std::wstring p = ReadRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"Path", L"");
@@ -792,6 +1129,42 @@ static DrvState GetDrvState(std::wstring* detail = nullptr) {
     if (!hasMain && !hasReal)              return DS_BROKEN;       // 都没有
     return DS_MIXED;
 }
+
+// 补丁模式持久守护：手动切换到补丁模式后持久生效，持续压住官方客户端并守护 openvrpaths.vrpath 不被官方顶掉；
+// 手动切回原厂模式后 GetDrvState() != DS_PATCHED，本函数自动退出不再干涉。
+static void EnforcePatchModeGuard(std::wstring* noteOut = nullptr) {
+    if (GetDrvState(nullptr) != DS_PATCHED) return;
+    std::wstring notes;
+    std::wstring off = OfficialDir();
+    if (!off.empty()) SaveOfficialDir(off);
+
+    // 1) 压住官方客户端（占住互斥体 + 若官方 EXE 未改名或仍在运行则终止并改名为 .disabled）
+    HoldAssistantMutex(true);
+    if (FileExists(AssistantExePath()) || AssistantRunning()) {
+        std::wstring m;
+        if (SetAssistantDisabled(true, m)) {
+            notes += m + L"\r\n";
+        }
+    }
+
+    // 2) 保护 HKCU\SOFTWARE\HuaweiPCVRAssistant\Path 与 openvrpaths.vrpath 不被官方覆盖
+    const std::wstring curReg = ReadRegStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"Path", L"");
+    if (_wcsicmp(curReg.c_str(), BaseDir().c_str()) != 0) {
+        RegWriteStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"Path", BaseDir());
+    }
+    int nRem = RemoveForeignDriverRegs(BaseDir());
+    if (nRem > 0) {
+        notes += Fmt(L"已清理 %d 条被官方写回的冲突驱动登记\r\n", nRem);
+    }
+    if (!DriverRegistered()) {
+        std::wstring rm;
+        RegisterDriver(false, rm);
+        notes += L"已重新登记本客户端驱动到 openvrpaths.vrpath\r\n";
+    }
+    std::wstring safeNote;
+    EnsureSteamVrDriverEnabled(safeNote);
+    if (noteOut) *noteOut = notes;
+}
 static std::wstring DrvStateName(DrvState s) {
     switch (s) {
     case DS_FACTORY: return L"原厂模式（未打补丁）";
@@ -803,6 +1176,14 @@ static std::wstring DrvStateName(DrvState s) {
 
 static bool SwitchToPatch(std::wstring& msg) {
     std::wstring r;
+    {
+        std::wstring extNote;
+        if (!EnsureOfficialDriverExtracted(&extNote)) {
+            msg = extNote + L"\n\n请先安装以下任一官方组件后再切换补丁模式：\n1) Steam「HUAWEI VR Glass 6DoF Driver」（推荐）\n2) 华为官方 VR Glass 电脑助手";
+            return false;
+        }
+        if (!extNote.empty()) r += L"  " + extNote + L"\n";
+    }
     { std::wstring kr; if (!EnsureSteamVrClosed(msg, kr)) return false; if (!kr.empty()) r += L"已关闭 SteamVR\n" + kr; }
     SteamRestarter sr;
     if (!EnsureDriverUnlocked(msg, sr.on)) return false;
@@ -839,12 +1220,12 @@ static bool SwitchToPatch(std::wstring& msg) {
         r += L"  已启用震动翻译模式（haptic_patch.ini）\n";
     }
     ApplyPoseFix(r);        // 手柄姿态修正（默认启用）
-    // 3.2) 打补丁 = 禁用原版助手（改名 + 占住互斥体），卸载时自动恢复
+    // 3.2) 打补丁 = 持久禁用原版助手（改名 + 占住互斥体），手动切回原厂或卸载时恢复
     {
         std::wstring m; SetAssistantDisabled(true, m); HoldAssistantMutex(true);
         r += L"  " + m + L"\n";
     }
-    // 3.3) 驱动/助手完全走本客户端自己的目录；其它同名驱动登记清掉
+    // 3.3) 驱动/助手持久走本客户端自己的目录；其它同名驱动登记清掉
     {
         std::wstring off = OfficialDir();
         SaveOfficialDir(off);
@@ -857,14 +1238,14 @@ static bool SwitchToPatch(std::wstring& msg) {
         std::wstring rm; RegisterDriver(false, rm);
         int n = RemoveForeignDriverRegs(BaseDir());
         if (n) r += Fmt(L"  已清理 %d 条非本目录的 huaweiVR 驱动登记\n", n);
-        r += L"  驱动登记已指向本客户端目录\n";
+        r += L"  驱动登记已持久指向本客户端目录\n";
     }
     // 4) 校验
     bool ok1 = false, ok2 = false;
     std::wstring hr = Sha(real, &ok1), hm = Sha(main, &ok2);
     if (!ok1 || hr != kOriginalSha) { msg = L"校验失败：备份的原厂 DLL 哈希不对！\n" + r; return false; }
     r += L"  校验通过：原厂备份哈希与厂商清单一致\n";
-    msg = L"已切到【补丁模式】：\n" + r + L"\n重启 SteamVR 生效。";
+    msg = L"已切到【补丁模式】（持久生效）：\n" + r + L"\n重启 SteamVR 生效。";
     return true;
 }
 
@@ -918,7 +1299,7 @@ static bool SwitchToFactory(std::wstring& msg) {
 
 // ---------------------------------------------------------------- 状态汇总
 static int DriverDirectModeFromLog() {
-    std::wstring p = SteamVRDir() + L"\\..\\..\\..\\logs\\vrserver.txt";
+    std::wstring p = SteamVrLogDir() + L"\\vrserver.txt";
     FILE* f = _wfopen(p.c_str(), L"rb");
     if (!f) return -1;
     std::string s; char b[8192]; size_t n;
@@ -938,20 +1319,24 @@ static std::wstring HintText() {
         return L"当前为补丁模式：安装时已对原厂助手 EXE 做了重命名。要进入原厂模式，请在「高级设置」里切换。";
     return L"当前为原厂驱动：请关闭 lite，用原厂助手启动。要进入补丁模式，请在「高级设置」里切换。";
 }
+static bool OpenXrRunning();
+static std::wstring OpenXrFindHuaweiDir();
 static std::wstring StatusText() {
     bool svr = SteamVrRunning();
+    bool oxr = OpenXrRunning();
     bool dmRun = !FindProcs(L"HwVRDesktop.exe").empty();
     std::wstring svrPid;
     for (DWORD pid : FindProcs(L"vrserver.exe")) svrPid += Fmt(L"%lu ", pid);
+    bool hmdExt = HvFindGlassesDisplay();
     bool hmd = HasHmdDisplay();
     bool cv10 = HasCv10UsbDevice();
     bool dongle = Has6DofDevice();
     HwVrCtrlTelemetry tel{};
     bool hasTel = HwVrCtrlTelemetryRead(&tel, 4000ULL);
-    bool hmdPresent = hmd || cv10 || dongle || hasTel;
+    bool hmdPresent = hmdExt || hmd || cv10 || dongle || hasTel;
 
     std::wstring s;
-    s += Fmt(L"VR 头显              : %s\r\n", hmd ? L"已连接（显示器模式）" : (hmdPresent ? L"已连接（VR 直连）" : L"未连接"));
+    s += Fmt(L"VR 头显              : %s\r\n", hmdExt ? L"已连接（扩展模式）" : (hmdPresent ? L"已连接（直连模式）" : L"未连接"));
     const wchar_t* trackMode = dongle ? L"6DoF 模式" : (hmdPresent ? L"3DoF 模式" : L"未就绪（请连接眼镜）");
     s += Fmt(L"当前模式             : %s\r\n", trackMode);
 
@@ -960,7 +1345,7 @@ static std::wstring StatusText() {
     if (hasTel && tel.cf20Conn) {
         cfStr = (tel.cf20Bat > 0) ? Fmt(L"已连接 ✓ ｜ 电量 %u%%", (unsigned)tel.cf20Bat)
                                   : L"已连接 ✓ ｜ 电量 读取中";
-    } else if (svr || dmRun) {
+    } else if (svr || dmRun || oxr) {
         cfStr = L"未连接（按手柄任意键唤醒）";
     } else {
         cfStr = L"未连接（启动桌面/VR 模式自动连接）";
@@ -979,7 +1364,9 @@ static std::wstring StatusText() {
                  fmt6(tel.left6Conn, tel.left6Bat).c_str(),
                  fmt6(tel.right6Conn, tel.right6Bat).c_str());
     }
-    s += Fmt(L"SteamVR              : %s\r\n", svr ? (L"运行中 ✓ " + svrPid).c_str() : L"未运行");
+    std::wstring vrRunStr = svr ? (L"SteamVR 运行中 ✓ " + svrPid)
+                          : (oxr ? L"OnlyLix的OpenXR 运行中 ✓" : L"未运行");
+    s += Fmt(L"VR 模式              : %s\r\n", vrRunStr.c_str());
     return s;
 }
 static std::wstring ModeName4(int m) {
@@ -1058,6 +1445,19 @@ static void WriteFileUtf8(const std::wstring& path, const std::wstring& text) {
 #define IDC_AMDVR_MODE   1095
 #define IDC_CAP_AUDIO    1096
 #define IDC_CAP_LBL_AUD  1097
+#define IDC_OXR_LBL      1098
+#define IDC_OXR_MODE     1099
+#define IDC_OXR_3DOF     1100
+#define IDC_UPD_CHECK    1101
+#define IDC_UPD_GITHUB   1102
+#define IDC_UPD_STATUS   1103
+#define IDC_START_DROP   1104
+#define IDM_VR_ASK          31001
+#define IDM_VR_STEAMVR      31002
+#define IDM_VR_OPENXR       31003
+#define IDM_VR_OXR_SETUP    31004
+#define IDM_VR_PICK_STEAMVR 31011
+#define IDM_VR_PICK_OPENXR  31012
 #define WM_TRAYICON      (WM_APP + 77)
 #define IDC_TIMER        1
 #define IDC_TIMER_DP     2
@@ -1066,7 +1466,7 @@ static const int kNavWidth = 186;
 static int  g_curPage = 0;   // 0=首页 1=桌面投屏 2=设备与驱动 3=设置与关于
 static HWND g_navBtns[4] = {0};
 static HWND g_hStatus = NULL, g_hMsg = NULL;
-static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnDesktop = NULL, g_btnDeskPanel = NULL;
+static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnStartDrop = NULL, g_btnDesktop = NULL;
 static HWND g_mainSwitch = NULL;
 static HWND g_capLblView = NULL, g_capLblAsp = NULL, g_capLblQual = NULL, g_capLblDir = NULL, g_capLblAud = NULL;
 static HWND g_cbCapView = NULL, g_cbCapAspect = NULL, g_cbCapQual = NULL, g_cbCapAudio = NULL;
@@ -1076,8 +1476,15 @@ static bool g_homeRecOn = false;
 static std::wstring g_homeLastCapFile;
 static HWND g_chkAutoDesk = NULL, g_chkAutoBoot = NULL;
 static HWND g_lblAmdVr = NULL, g_cbAmdVr = NULL;
+static HWND g_lblOxr = NULL, g_cbOxrMode = NULL, g_chkOxr3Dof = NULL;
 static HWND g_devHint = NULL, g_devLog = NULL;
-static HWND g_btnVrMode = NULL, g_btnPose = NULL, g_btnLog = NULL, g_btnDir = NULL;
+#define IDC_ADV_DIAG     1091
+#define IDC_ADV_OXR      1092
+static HWND g_btnVrMode = NULL, g_btnCf20Pair = NULL, g_btnPose = NULL, g_btnDiag = NULL, g_btnOxr = NULL;
+static bool g_cachedSvr = false, g_cachedOxr = false, g_cachedDesk = false;
+static ULONGLONG g_runStateTick = 0;
+static bool g_pageInited = false;
+static HWND g_btnCheckUpd = NULL, g_btnGithubLog = NULL, g_lblUpdStatus = NULL;
 static HWND g_aboutEdit = NULL;
 static bool g_trayAdded = false;
 static bool g_startInTray = false;
@@ -1154,16 +1561,37 @@ static void KillProcByName(const wchar_t* name) {
 }
 static bool DeskRunning() { return ProcExists(L"HwVRDesktop.exe"); }
 static void StopDesktop() { KillProcByName(L"HwVRDesktop.exe"); Sleep(400); }
+static int ReadVrLaunchMode() {
+    int m = (int)GetPrivateProfileIntW(L"general", L"vr_launch_mode", 0, ClientIni().c_str());
+    return (m >= 0 && m <= 2) ? m : 0; // 0=启动时选择 1=固定SteamVR 2=固定OpenXR
+}
+static void SaveVrLaunchMode(int m) {
+    if (m < 0 || m > 2) m = 0;
+    wchar_t b[8]; swprintf(b, 8, L"%d", m);
+    WritePrivateProfileStringW(L"general", L"vr_launch_mode", b, ClientIni().c_str());
+}
 static void UpdateModeButtons() {
     static int sLastState = -1;
-    bool vr = SteamVrRunning(), desk = DeskRunning();
-    int st = (vr ? 2 : 0) | (desk ? 1 : 0);
-    if (g_btnStart)   SetWindowTextW(g_btnStart,   vr ? L"关闭VR" : (desk ? L"切换VR模式" : L"启动VR模式"));
+    bool svr = SteamVrRunning(), oxr = OpenXrRunning(), desk = DeskRunning();
+    bool vr = svr || oxr;
+    bool isExt = HvFindGlassesDisplay();
+    int vrm = ReadVrLaunchMode();
+    int st = (svr ? 32 : 0) | (oxr ? 16 : 0) | (desk ? 8 : 0) | (isExt ? 4 : 0) | vrm;
+    if (g_btnStart) {
+        const wchar_t* label = L"启动 VR 模式";
+        if (vr) label = L"关闭 VR 模式";
+        else if (vrm == 1) label = L"启动 VR · SteamVR";
+        else if (vrm == 2) label = L"启动 VR · OnlyLix的OpenXR";
+        SetWindowTextW(g_btnStart, label);
+    }
     if (g_btnDesktop) SetWindowTextW(g_btnDesktop, desk ? L"关闭桌面模式" : (vr ? L"切换桌面模式" : L"启动桌面模式"));
+    if (g_btnVrMode)  SetWindowTextW(g_btnVrMode,  isExt ? L"切换为直连模式" : L"切换为扩展模式");
     if (st != sLastState) {
         sLastState = st;
-        if (g_btnStart) InvalidateRect(g_btnStart, NULL, TRUE);
-        if (g_btnDesktop) InvalidateRect(g_btnDesktop, NULL, TRUE);
+        if (g_btnStart)     InvalidateRect(g_btnStart, NULL, TRUE);
+        if (g_btnStartDrop) InvalidateRect(g_btnStartDrop, NULL, TRUE);
+        if (g_btnDesktop)   InvalidateRect(g_btnDesktop, NULL, TRUE);
+        if (g_btnVrMode)    InvalidateRect(g_btnVrMode, NULL, TRUE);
         HWND parent = g_btnStart ? GetParent(g_btnStart) : NULL;
         if (parent) {
             RECT r = { 0, 0, 2000, 72 };
@@ -1193,6 +1621,7 @@ static HFONT g_fontUi = NULL, g_fontBold = NULL, g_fontTitle = NULL, g_fontSub =
 
 static void EnsureFonts() {
     if (g_fontUi) return;
+    // 配合 manifest 的 gdiScaling=true 原生高 DPI 矢量渲染 + ClearType，字体清晰锐利无锯齿
     g_fontUi    = CreateFontW(-15, 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     g_fontBold  = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     g_fontTitle = CreateFontW(-20, 0, 0, 0, FW_BOLD,     0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -1281,7 +1710,9 @@ static void RebuildBrushes() {
     g_brBg   = CreateSolidBrush(ThBg());
     g_brSide = CreateSolidBrush(ThSide());
 }
-static BOOL CALLBACK InvalidateAllProc(HWND h, LPARAM) { ApplyWindowTheme(h); InvalidateRect(h, NULL, TRUE); return TRUE; }
+#include "openxr_mgr.h"
+#include "ui_modern.h"
+static BOOL CALLBACK InvalidateAllProc(HWND h, LPARAM) { ApplyWindowTheme(h); UiApplyModernControls(h, g_dark); InvalidateRect(h, NULL, TRUE); return TRUE; }
 static void RepaintAll() { EnumThreadWindows(GetCurrentThreadId(), InvalidateAllProc, 0); }
 
 static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
@@ -1326,9 +1757,11 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
     }
 
     bool isVrStart   = (d->CtlID == IDC_START);
+    bool isVrDrop    = (d->CtlID == IDC_START_DROP);
     bool isDeskStart = (d->CtlID == IDC_DESKTOP);
-    bool isStop      = (isVrStart && SteamVrRunning()) || (isDeskStart && DeskRunning()) || (d->CtlID == IDC_CAP_REC && g_homeRecOn);
-    bool primary     = (isVrStart || d->CtlID == IDC_MAIN_SWITCH || d->CtlID == IDC_ADV_SWITCH || d->CtlID == IDC_ADV_VRMODE || d->CtlID == IDC_CAP_SHOT);
+    bool vrActive    = g_cachedSvr || g_cachedOxr;
+    bool isStop      = ((isVrStart || isVrDrop) && vrActive) || (isDeskStart && g_cachedDesk) || (d->CtlID == IDC_CAP_REC && g_homeRecOn);
+    bool primary     = (isVrStart || isVrDrop || d->CtlID == IDC_MAIN_SWITCH || d->CtlID == IDC_ADV_SWITCH || d->CtlID == IDC_ADV_VRMODE || d->CtlID == IDC_CAP_SHOT);
     COLORREF bg = pressed ? ThBtnPr() : ThBtn();
     COLORREF border = ThBorder();
     COLORREF fg = ThText();
@@ -1352,7 +1785,22 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
     HBRUSH br = CreateSolidBrush(bg);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-    RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
+    if (isVrStart) {
+        // 组合按钮左半：左侧圆角，右侧直角与下拉按钮无缝拼接
+        RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right + 10, d->rcItem.bottom, 10, 10);
+        // 右边缘细分隔线
+        HPEN sepPen = CreatePen(PS_SOLID, 1, isStop ? RGB(252, 165, 165) : RGB(147, 197, 253));
+        HGDIOBJ os = SelectObject(dc, sepPen);
+        MoveToEx(dc, d->rcItem.right - 1, d->rcItem.top + 6, NULL);
+        LineTo(dc, d->rcItem.right - 1, d->rcItem.bottom - 6);
+        SelectObject(dc, os);
+        DeleteObject(sepPen);
+    } else if (isVrDrop) {
+        // 组合按钮右半：左侧直角，右侧圆角
+        RoundRect(dc, d->rcItem.left - 10, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
+    } else {
+        RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
+    }
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(br); DeleteObject(pen);
     HGDIOBJ of = SelectObject(dc, (primary || isDeskStart || isStop) ? g_fontBold : g_fontUi);
@@ -1376,19 +1824,31 @@ static LRESULT OnThemeMsg(HWND h, UINT m, WPARAM w, LPARAM l) {
         HWND ctrl = (HWND)l;
         int id = GetDlgCtrlID(ctrl);
         bool onBg = (ctrl == g_hMsg);
-        bool isSub = (ctrl == g_hMsg || ctrl == g_devHint || ctrl == g_capHint || (id >= 1340 && id < 1400));
+        bool isSub = (ctrl == g_hMsg || ctrl == g_devHint || ctrl == g_capHint || ctrl == g_lblUpdStatus || (id >= 1340 && id < 1400));
         SetTextColor(dc, isSub ? ThSub() : ThText());
         SetBkColor(dc, onBg ? ThBg() : ThCard());
         SetBkMode(dc, OPAQUE);
         return (LRESULT)(onBg ? (g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1))
                               : (g_brCard ? g_brCard : (HBRUSH)(COLOR_WINDOW + 1)));
     }
+    case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN: {
         HDC dc = (HDC)w;
         SetTextColor(dc, ThText());
         SetBkColor(dc, ThCard());
         SetBkMode(dc, OPAQUE);
         return (LRESULT)(g_brCard ? g_brCard : (HBRUSH)(COLOR_WINDOW + 1));
+    }
+    case WM_NOTIFY: {
+        LPNMHDR nm = (LPNMHDR)l;
+        if (nm && nm->code == NM_CUSTOMDRAW) {
+            wchar_t cls[64] = { 0 };
+            GetClassNameW(nm->hwndFrom, cls, 64);
+            if (_wcsicmp(cls, L"msctls_trackbar32") == 0) {
+                return UiDrawModernTrackbar((LPNMCUSTOMDRAW)l);
+            }
+        }
+        break;
     }
     case WM_DRAWITEM: return DrawFlatButton((const DRAWITEMSTRUCT*)l);
     }
@@ -1510,7 +1970,7 @@ static bool UnplugAllVirtualDisplays(std::wstring& outMsg) {
     return ok;
 }
 static bool EnsureDirectModeEntry(std::wstring& note) {
-    std::wstring p = SteamVRDir() + L"\\..\\..\\..\\config\\steamvr.vrsettings";
+    std::wstring p = SteamVrConfigDir() + L"\\steamvr.vrsettings";
     FILE* f = _wfopen(p.c_str(), L"rb");
     if (!f) { note = L"找不到 steamvr.vrsettings"; return false; }
     std::string text; char buf[8192]; size_t n;
@@ -1520,7 +1980,7 @@ static bool EnsureDirectModeEntry(std::wstring& note) {
     size_t b = (k == std::string::npos) ? std::string::npos : text.find('{', k);
     size_t e = (b == std::string::npos) ? std::string::npos : text.find('}', b);
     std::vector<std::pair<int, int> > pairs;
-    bool found = false;
+    bool found2 = false, found3 = false;
     if (b != std::string::npos && e != std::string::npos) {
         std::string block = text.substr(b, e - b + 1);
         int count = 0;
@@ -1535,11 +1995,13 @@ static bool EnsureDirectModeEntry(std::wstring& note) {
             int vid = atoi(block.c_str() + block.find(':', iv) + 1);
             int pid = atoi(block.c_str() + block.find(':', ip) + 1);
             pairs.push_back(std::make_pair(vid, pid));
-            if (vid == 63010 && pid == 2) found = true;
+            if (vid == 63010 && pid == 2) found2 = true;
+            if (vid == 63010 && pid == 3) found3 = true;
         }
     }
-    if (found) { note = L"SteamVR 配置里已包含本机头显直连项"; return false; }
-    pairs.push_back(std::make_pair(63010, 2));
+    if (found2 && found3) { note = L"SteamVR 配置里已包含本机头显直连项"; return false; }
+    if (!found2) pairs.push_back(std::make_pair(63010, 2));
+    if (!found3) pairs.push_back(std::make_pair(63010, 3));
     std::string nb = "\"direct_mode\" : {\n      \"count\" : " + std::to_string((int)pairs.size());
     for (size_t i = 0; i < pairs.size(); i++) {
         nb += ",\n      \"edidPid" + std::to_string(i) + "\" : " + std::to_string(pairs[i].second);
@@ -1562,7 +2024,7 @@ static bool EnsureDirectModeEntry(std::wstring& note) {
 }
 static bool SetSteamVrDirectMode(bool enable, std::wstring& note) {
     if (enable) return EnsureDirectModeEntry(note);
-    std::wstring p = SteamVRDir() + L"\\..\\..\\..\\config\\steamvr.vrsettings";
+    std::wstring p = SteamVrConfigDir() + L"\\steamvr.vrsettings";
     FILE* f = _wfopen(p.c_str(), L"rb");
     if (!f) { note = L"找不到 steamvr.vrsettings"; return false; }
     std::string text; char buf[8192]; size_t n;
@@ -1589,7 +2051,7 @@ static bool SetSteamVrDirectMode(bool enable, std::wstring& note) {
         if (iv == std::string::npos || ip == std::string::npos) continue;
         int vid = atoi(block.c_str() + block.find(':', iv) + 1);
         int pid = atoi(block.c_str() + block.find(':', ip) + 1);
-        if (vid == 63010 && pid == 2) { removed = true; continue; }
+        if (vid == 63010 && (pid == 2 || pid == 3)) { removed = true; continue; }
         kept.push_back(std::make_pair(vid, pid));
     }
     if (!removed) { note = L"SteamVR 已处于扩展模式"; return false; }
@@ -1607,18 +2069,33 @@ static bool SetSteamVrDirectMode(bool enable, std::wstring& note) {
     note = L"已切为 SteamVR 扩展模式（移除 direct_mode 直连项）";
     return true;
 }
-static void FixVrDisplayMode(std::wstring& msg) {
+static void SwitchToDirectMode(std::wstring& msg) {
     std::wstring r;
-    if (SteamVrRunning()) { std::wstring kr; KillSteamVr(kr); r += L"已关闭 SteamVR\n"; Sleep(1500); }
-    std::wstring note; ApplyGpuVrMode(true, note);
-    r += note + L"\n";
+    if (DeskRunning()) { StopDesktop(); r += L"已关闭桌面模式\r\n"; }
+    if (OpenXrRunning()) { StopHuaweiOpenXr(); r += L"已关闭外置 OnlyLix的OpenXR\r\n"; }
+    if (SteamVrRunning()) { std::wstring kr; KillSteamVr(kr); r += L"已关闭 SteamVR\r\n"; Sleep(1500); }
+    std::wstring note; ApplyGpuVrMode(false, note);
+    if (!note.empty()) r += note + L"\r\n";
+    if (!HasNvidiaDriver() && GetAmdVrMode() == 0) {
+        r += L"提示：当前为非 N 卡且「SteamVR 非 N 卡兼容模式」为方案 A（扩展模式）；如需尝试原生直连，请切换为方案 B（实验性原生直连，性能更优）。\r\n";
+    }
     RegWriteStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"Path", BaseDir());
     RemoveForeignDriverRegs(BaseDir());
-    r += UnplugVirtualDisplays() ? L"已发送“断开虚拟显示器”命令\n"
-                                 : L"没找到虚拟显示设备（可能没装官方投屏驱动）\n";
+    r += UnplugVirtualDisplays() ? L"已发送“断开虚拟显示器”命令\r\n"
+                                 : L"没找到虚拟显示设备（可能没装官方投屏驱动）\r\n";
     std::wstring m; StartSteamVr(m);
-    r += m + L"\n";
+    r += m + L"\r\n";
     msg = r;
+}
+static bool SwitchToExtendedMode(std::wstring& msg) {
+    std::wstring note;
+    if (HvEnsureGlassesDisplay(note)) {
+        msg = L"已切换为扩展模式（眼镜屏已挂载为 Windows 扩展显示器）。\r\n";
+        if (!note.empty()) msg += note + L"\r\n";
+        return true;
+    }
+    msg = L"切换为扩展模式失败：\r\n" + note + L"\r\n";
+    return false;
 }
 
 static HWND g_advSwitch = NULL;
@@ -1640,17 +2117,27 @@ static void RefreshDriverUi() {
         SetWindowTextW(g_advSwitch, patched ? L"切换到原厂模式" : L"切换到补丁模式");
     if (g_devHint) {
         SetWindowTextW(g_devHint, patched
-            ? L"当前为补丁驱动（已默认启用震动翻译与手柄姿态修正，并屏蔽原厂旧助手）"
-            : L"当前为原厂驱动（未启用震动修复；建议切换到补丁模式以获得完整功能）");
+            ? L"当前为补丁驱动（手动切换、持久生效；已屏蔽原厂旧助手，切回原厂模式即可放回）"
+            : L"当前为原厂驱动（未启用震动修复；点击上方按钮可手动切换到补丁模式）");
     }
 }
 
+static void RefreshRunStateCache(bool force) {
+    ULONGLONG now = GetTickCount64();
+    if (!force && g_runStateTick != 0 && (now - g_runStateTick) < 1200ULL) return;
+    g_cachedSvr  = SteamVrRunning();
+    g_cachedOxr  = OpenXrRunning();
+    g_cachedDesk = DeskRunning();
+    g_runStateTick = now;
+}
+
 static void RefreshStatus() {
+    RefreshRunStateCache(true);
     if (g_hStatus) {
         std::wstring t = StatusText();
         DrvState ds = GetDrvState();
         t += Fmt(L"驱动模式             : %s\r\n", ds == DS_PATCHED ? L"补丁模式（已内置震动翻译） ✓" : L"原厂驱动");
-        t += Fmt(L"桌面模式             : %s\r\n", DeskRunning() ? L"运行中 ✓" : L"未运行");
+        t += Fmt(L"桌面模式             : %s\r\n", g_cachedDesk ? L"运行中 ✓" : L"未运行");
         wchar_t cur[8192] = {0};
         GetWindowTextW(g_hStatus, cur, 8191);
         if (t != cur) {
@@ -1661,6 +2148,13 @@ static void RefreshStatus() {
         }
     }
     RefreshDriverUi();
+    if (g_devHint) {
+        std::wstring oxrDir = OpenXrFindHuaweiDir();
+        std::wstring hint = oxrDir.empty()
+            ? (L"外置 OnlyLix的OpenXR：未检测到（点「OnlyLix的OpenXR 组件…」可指定目录或下载） ｜ 当前运行时：" + OpenXrActiveSummary())
+            : (L"外置 OnlyLix的OpenXR：已就绪 (" + oxrDir + L") ｜ 当前运行时：" + OpenXrActiveSummary());
+        SetWindowTextW(g_devHint, hint.c_str());
+    }
 }
 
 static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int w, int h, int id, HFONT f) {
@@ -1673,31 +2167,20 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
-// ================= 版本号 + 更新日志 =================
-static const wchar_t* kClientVer = L"1.6.3";
+// ================= 版本号 + 精简更新日志 =================
+static const wchar_t* kClientVer = L"1.6.4";
 static const wchar_t* kChangelog =
-    L"HwVRGlassLite v1.6.3 更新日志\r\n"
+    L"HwVRGlassLite v1.6.4（华为 VR Glass 轻量客户端）\r\n"
+    L"项目主页：https://github.com/fkun1754/HwVRGlassLite\r\n"
     L"\r\n"
-    L"1.6.3  纯 3DoF 模式全面支持 SteamVR：无 6DoF 套件时自动伪装初始化并通过 Hmd.dll 90Hz 直喂头显 3DoF 姿态；CF20 蓝牙手柄在 VR 模式下自动模拟为 Vive 手柄，桌面与 VR 双端换装磨砂黑 3DoF 实模\r\n"
-    L"       桌面模式性能与非 N 卡兼容优化：多屏 90Hz 渲染降载（修复 RTX 3060 卡顿），支持 AMD/Intel 显卡桌面模式与 VR 模式方案 A/B 切换；3DoF 触控板灵敏度翻倍、滑动零卡顿与点击防抖锁死\r\n"
-    L"       首页状态升级：直连模式下精准识别 CV10 头显、实时显示 3DoF/6DoF 模式与 3DoF/6DoF 手柄真实电量\r\n"
-    L"       截屏与录屏升级：修复首次截屏黑屏问题；录屏新增 WASAPI 音频录制（支持仅内部音频 / 麦克风+内部音频 / 静音）\r\n"
-    L"1.6.2  修复跨设备 VR 透视视角不平齐：驱动启动时动态读取当前头显 vrglass-handler.xml 出厂标定，切换补丁模式自动同步 cam_patch.ini 并对齐驱动缺省参数\r\n"
-    L"       优化 VR 透视曝光与高光：GPU 透视着色器加入温和的高光滚降压顶，回调 AGC 与默认亮度/Gamma，消除画面过曝死白\r\n"
-    L"       修复 SteamVR 手柄旁透视小窗口左右反转：统一相机外参为标准 OpenVR 坐标系并关闭像素镜像，主屏 RoomView 与手柄小窗方向同时与现实一致\r\n"
-    L"1.6.1  修复 VR 模式下退出 SteamVR 后反复自动重启的问题\r\n"
-    L"       VR 模式透视升级 2x 超采样（1280x960/眼 + CAS 锐化）并改用 VR6DOF 同步双目回调，彻底消除画面闪烁并同步桌面亮度与色调曲线\r\n"
-    L"       VR 透视改用 RouteClock 到达时间戳精准对齐头姿（消除果冻晃动与转头卡顿），同时恢复桌面模式独立 90Hz ATW\r\n"
-    L"1.6.0  全兼容 6DoF 与 3DoF：自动检测 6DoF 套件并在无 6DoF 套件时无缝回退 3DoF\r\n"
-    L"       交互全面升级：支持 6DoF 双手柄（3D 模型、握持抓取移动/调距缩放）、3DoF 蓝牙手柄 CF20（内置配对与触控板顺滑滚轮）、头手交互（头部准星防抖+静置隐藏+裸手捏合骨架）\r\n"
-    L"       支持 6DoF / 3DoF 全按键自定义，按下对应手柄按键自动切换交互模式\r\n"
-    L"       VR 模式透视升级为与桌面模式同源的 D3D11 GPU 校正管线（8.4° 仰俯标定、AGC 曝光、Gamma 1.5），消除双重 ATW 晃动\r\n"
-    L"       客户端四分页重构，支持最多 4 屏弧面投影、VR 视角截屏/录屏与精简日志输出\r\n"
-    L"1.5.5  桌面模式画质与流畅度调优：硬件 Mipmap 链 + CAS 锐化 + 16x 各向异性过滤 + 三缓冲 90Hz VSync\r\n"
-    L"1.5.4  桌面模式与 SteamVR 透视移植官方 GAAVST3 立体校正与 Gamma 1.5 管线\r\n"
-    L"1.5.3  桌面模式适配 6DoF 双目透视与快速点头重置定位\r\n"
-    L"1.5.0  新增独立桌面模式、3D 显示，修复 SteamVR 与官方/NOLO 驱动冲突\r\n"
-    L"1.4.0  增加 SteamVR 原生透视与亮度控制\r\n";
+    L"v1.6.4 主要更新：\r\n"
+    L"• 合规驱动架构：安装包不再内置华为原厂私有驱动，运行时自动从已安装的 Steam 6DoF 驱动或官方助手提取\r\n"
+    L"• 外置 OnlyLix的OpenXR（Huawei-Vrglass-Runtime）联动：首页统一「启动 VR 模式 ▾」，支持启动时选择或固定 SteamVR / OnlyLix的OpenXR\r\n"
+    L"• 彻底修复 3DoF IMU 无响应（多 HID 接口冲突过滤）及 3DoF SteamVR 休眠后黑屏无法唤醒问题\r\n"
+    L"• 现代界面与切页性能优化：清晰高 DPI 字体、双缓冲零闪烁切页、全界面按钮防截断；桌面超分最高 3.0×\r\n"
+    L"• 跨模式不断流录屏、3DoF 自动配对/自愈、丝滑滚轮优化与一键诊断日志 ZIP 导出\r\n"
+    L"\r\n"
+    L"点击上方「检查更新」检测新版本，或点击「前往 GitHub 查看完整日志」浏览全部历史版本说明。\r\n";
 
 static BOOL CALLBACK CloseSecondaryProc(HWND w, LPARAM) {
     wchar_t cls[64] = {0};
@@ -1727,6 +2210,7 @@ static void RestorePoseFactory(std::wstring& r) {
 #include "hotkeyedit.h"
 #include "hvdisplay.h"      // 桌面模式切换：NVAPI 关直连模式 + 显示就绪检查（复刻官方做法）
 #include "vr_capture.h"
+#include "diag_export.h"    // 一键全面诊断日志采集与 ZIP 导出
 
 // ---------------- 首页眼镜视角截屏 / 录屏配置（桌面模式 & SteamVR 共用） ----------------
 static std::wstring CapIniPath() {
@@ -1782,6 +2266,31 @@ static void SaveCapCfgFromUi() {
         WritePrivateProfileStringW(L"capture", L"audio", b, ini.c_str());
     }
 }
+static bool g_wasOpenXrRunning = false;
+static bool g_exitingClient = false;
+
+static bool LaunchDesktopModeProcess(std::wstring& errOut) {
+    std::wstring note;
+    if (!HvEnsureGlassesDisplay(note)) {
+        errOut = note.empty() ? L"眼镜屏未能切回扩展模式" : note;
+        return false;
+    }
+    std::wstring dir = ExeDir() + L"\\desktop-mode";
+    std::wstring exe = dir + L"\\HwVRDesktop.exe";
+    if (!FileExists(exe)) {
+        errOut = L"未找到桌面模式程序：" + exe;
+        return false;
+    }
+    wchar_t args[64];
+    swprintf(args, 64, L"--parent %lu", (unsigned long)GetCurrentProcessId());
+    HINSTANCE r = ShellExecuteW(NULL, L"open", exe.c_str(), args, dir.c_str(), SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32) {
+        errOut = L"启动桌面模式失败（可能被安全软件拦截）";
+        return false;
+    }
+    return true;
+}
+
 static void HomeCapHandleTimer(HWND h) {
     bool deskRec = DeskRunning() && (GetPrivateProfileIntW(L"capture", L"recording", 0, CapIniPath().c_str()) != 0);
     bool vrRec   = VrCap::IsRecording();
@@ -1815,15 +2324,19 @@ static void HomeCapHandleTimer(HWND h) {
 // ---------------- 四分页几何与切换 ----------------
 static void SwitchPage(HWND h, int page) {
     if (page < 0 || page > 3) page = 0;
+    if (g_pageInited && g_curPage == page) return;
+    g_pageInited = true;
     g_curPage = page;
     int p0 = (page == 0) ? SW_SHOW : SW_HIDE;
     int p2 = (page == 2) ? SW_SHOW : SW_HIDE;
     int p3 = (page == 3) ? SW_SHOW : SW_HIDE;
 
+    SendMessageW(h, WM_SETREDRAW, FALSE, 0);
+
     // Page 0: 首页
     if (g_btnStart)     ShowWindow(g_btnStart, p0);
+    if (g_btnStartDrop) ShowWindow(g_btnStartDrop, p0);
     if (g_btnDesktop)   ShowWindow(g_btnDesktop, p0);
-    if (g_btnDeskPanel) ShowWindow(g_btnDeskPanel, p0);
     if (g_btnRefresh)   ShowWindow(g_btnRefresh, p0);
     if (g_hStatus)      ShowWindow(g_hStatus, p0);
     if (g_mainSwitch)   ShowWindow(g_mainSwitch, (page == 0 && GetDrvState() != DS_PATCHED) ? SW_SHOW : SW_HIDE);
@@ -1847,24 +2360,28 @@ static void SwitchPage(HWND h, int page) {
     DpShowPage(h, page == 1);
 
     // Page 2: 设备与驱动
-    if (g_advSwitch) ShowWindow(g_advSwitch, p2);
-    if (g_btnVrMode) ShowWindow(g_btnVrMode, p2);
-    if (g_btnPose)   ShowWindow(g_btnPose, p2);
-    if (g_btnLog)    ShowWindow(g_btnLog, p2);
-    if (g_btnDir)    ShowWindow(g_btnDir, p2);
-    if (g_devHint)   ShowWindow(g_devHint, p2);
-    if (g_devLog)    ShowWindow(g_devLog, p2);
+    if (g_advSwitch)   ShowWindow(g_advSwitch, p2);
+    if (g_btnVrMode)   ShowWindow(g_btnVrMode, p2);
+    if (g_btnCf20Pair) ShowWindow(g_btnCf20Pair, p2);
+    if (g_btnPose)     ShowWindow(g_btnPose, p2);
+    if (g_btnDiag)     ShowWindow(g_btnDiag, p2);
+    if (g_btnOxr)      ShowWindow(g_btnOxr, p2);
+    if (g_lblAmdVr)    ShowWindow(g_lblAmdVr, p2);
+    if (g_cbAmdVr)     ShowWindow(g_cbAmdVr, p2);
+    if (g_devHint)     ShowWindow(g_devHint, p2);
+    if (g_devLog)      ShowWindow(g_devLog, p2);
 
     // Page 3: 设置与关于
-    if (g_chkAutoDesk) ShowWindow(g_chkAutoDesk, p3);
-    if (g_chkAutoBoot) ShowWindow(g_chkAutoBoot, p3);
+    if (g_chkAutoDesk)  ShowWindow(g_chkAutoDesk, p3);
+    if (g_chkAutoBoot)  ShowWindow(g_chkAutoBoot, p3);
     for (int i = 0; i < 3; i++) if (g_themeRadio[i]) ShowWindow(g_themeRadio[i], p3);
-    if (g_lblAmdVr)    ShowWindow(g_lblAmdVr, p3);
-    if (g_cbAmdVr)     ShowWindow(g_cbAmdVr, p3);
-    if (g_aboutEdit)   ShowWindow(g_aboutEdit, p3);
+    if (g_btnCheckUpd)  ShowWindow(g_btnCheckUpd, p3);
+    if (g_btnGithubLog) ShowWindow(g_btnGithubLog, p3);
+    if (g_lblUpdStatus) ShowWindow(g_lblUpdStatus, p3);
+    if (g_aboutEdit)    ShowWindow(g_aboutEdit, p3);
 
-    for (int i = 0; i < 4; i++) if (g_navBtns[i]) InvalidateRect(g_navBtns[i], NULL, TRUE);
-    InvalidateRect(h, NULL, TRUE);
+    SendMessageW(h, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_UPDATENOW);
 }
 
 static void LayoutChildren(HWND h) {
@@ -1883,9 +2400,9 @@ static void LayoutChildren(HWND h) {
     {
         int c1Y = 70, c1H = 104;
         int ax = contentX + inP, ay = c1Y + 48;
-        if (g_btnStart)     { SetWindowPos(g_btnStart,     NULL, ax, ay, 146, 36, SWP_NOZORDER); ax += 158; }
-        if (g_btnDesktop)   { SetWindowPos(g_btnDesktop,   NULL, ax, ay, 158, 36, SWP_NOZORDER); ax += 170; }
-        if (g_btnDeskPanel) { SetWindowPos(g_btnDeskPanel, NULL, ax, ay, 134, 36, SWP_NOZORDER); ax += 146; }
+        if (g_btnStart)     { SetWindowPos(g_btnStart,     NULL, ax, ay, 210, 36, SWP_NOZORDER); ax += 210; }
+        if (g_btnStartDrop) { SetWindowPos(g_btnStartDrop, NULL, ax, ay,  32, 36, SWP_NOZORDER); ax += 44;  }
+        if (g_btnDesktop)   { SetWindowPos(g_btnDesktop,   NULL, ax, ay, 144, 36, SWP_NOZORDER); ax += 156; }
         if (g_mainSwitch) {
             int swW = contentX + contentW - inP - ax;
             if (swW < 120) swW = 120;
@@ -1896,33 +2413,33 @@ static void LayoutChildren(HWND h) {
         int cx = contentX + inP, innerW = contentW - inP * 2;
         int r1y = cCapY + 44;
         int colW = (innerW - 16) / 3;
-        if (g_capLblView)  SetWindowPos(g_capLblView,  NULL, cx,                r1y + 4, 38, 20, SWP_NOZORDER);
-        if (g_cbCapView)   SetWindowPos(g_cbCapView,   NULL, cx + 40,           r1y,     colW - 44, 160, SWP_NOZORDER);
-        if (g_capLblAsp)   SetWindowPos(g_capLblAsp,   NULL, cx + colW + 8,     r1y + 4, 38, 20, SWP_NOZORDER);
-        if (g_cbCapAspect) SetWindowPos(g_cbCapAspect, NULL, cx + colW + 48,    r1y,     colW - 44, 160, SWP_NOZORDER);
-        if (g_capLblQual)  SetWindowPos(g_capLblQual,  NULL, cx + colW * 2 + 16, r1y + 4, 38, 20, SWP_NOZORDER);
-        if (g_cbCapQual)   SetWindowPos(g_cbCapQual,   NULL, cx + colW * 2 + 56, r1y,     innerW - (colW * 2 + 56), 160, SWP_NOZORDER);
+        if (g_capLblView)  SetWindowPos(g_capLblView,  NULL, cx,                r1y + 4, 42, 20, SWP_NOZORDER);
+        if (g_cbCapView)   SetWindowPos(g_cbCapView,   NULL, cx + 44,           r1y,     colW - 48, 160, SWP_NOZORDER);
+        if (g_capLblAsp)   SetWindowPos(g_capLblAsp,   NULL, cx + colW + 8,     r1y + 4, 42, 20, SWP_NOZORDER);
+        if (g_cbCapAspect) SetWindowPos(g_cbCapAspect, NULL, cx + colW + 52,    r1y,     colW - 48, 160, SWP_NOZORDER);
+        if (g_capLblQual)  SetWindowPos(g_capLblQual,  NULL, cx + colW * 2 + 16, r1y + 4, 42, 20, SWP_NOZORDER);
+        if (g_cbCapQual)   SetWindowPos(g_cbCapQual,   NULL, cx + colW * 2 + 60, r1y,     innerW - (colW * 2 + 60), 160, SWP_NOZORDER);
 
         int r2y = cCapY + 78;
-        int openW = 82, browseW = 92;
-        int edW = innerW - 40 - browseW - openW - 16;
+        int openW = 88, browseW = 98;
+        int edW = innerW - 44 - browseW - openW - 16;
         if (edW < 140) edW = 140;
-        if (g_capLblDir)    SetWindowPos(g_capLblDir,    NULL, cx,                      r2y + 4, 38, 20, SWP_NOZORDER);
-        if (g_edCapDir)     SetWindowPos(g_edCapDir,     NULL, cx + 40,                 r2y + 1, edW, 24, SWP_NOZORDER);
-        if (g_btnCapBrowse) SetWindowPos(g_btnCapBrowse, NULL, cx + 40 + edW + 8,       r2y,     browseW, 26, SWP_NOZORDER);
-        if (g_btnCapOpen)   SetWindowPos(g_btnCapOpen,   NULL, cx + 40 + edW + browseW + 16, r2y, openW, 26, SWP_NOZORDER);
+        if (g_capLblDir)    SetWindowPos(g_capLblDir,    NULL, cx,                      r2y + 4, 42, 20, SWP_NOZORDER);
+        if (g_edCapDir)     SetWindowPos(g_edCapDir,     NULL, cx + 44,                 r2y + 1, edW, 24, SWP_NOZORDER);
+        if (g_btnCapBrowse) SetWindowPos(g_btnCapBrowse, NULL, cx + 44 + edW + 8,       r2y,     browseW, 26, SWP_NOZORDER);
+        if (g_btnCapOpen)   SetWindowPos(g_btnCapOpen,   NULL, cx + 44 + edW + browseW + 16, r2y, openW, 26, SWP_NOZORDER);
 
         int r3y = cCapY + 112;
-        if (g_btnCapShot) SetWindowPos(g_btnCapShot, NULL, cx,       r3y, 102, 30, SWP_NOZORDER);
-        if (g_btnCapRec)  SetWindowPos(g_btnCapRec,  NULL, cx + 110, r3y, 112, 30, SWP_NOZORDER);
-        if (g_capLblAud)  SetWindowPos(g_capLblAud,  NULL, cx + 232, r3y + 6, 38, 20, SWP_NOZORDER);
-        if (g_cbCapAudio) SetWindowPos(g_cbCapAudio, NULL, cx + 272, r3y + 2, 186, 160, SWP_NOZORDER);
-        if (g_capHint)    SetWindowPos(g_capHint,    NULL, cx + 468, r3y + 6, (innerW > 468 ? innerW - 468 : 0), 20, SWP_NOZORDER);
+        if (g_btnCapShot) SetWindowPos(g_btnCapShot, NULL, cx,       r3y, 106, 30, SWP_NOZORDER);
+        if (g_btnCapRec)  SetWindowPos(g_btnCapRec,  NULL, cx + 114, r3y, 148, 30, SWP_NOZORDER);
+        if (g_capLblAud)  SetWindowPos(g_capLblAud,  NULL, cx + 272, r3y + 6, 42, 20, SWP_NOZORDER);
+        if (g_cbCapAudio) SetWindowPos(g_cbCapAudio, NULL, cx + 316, r3y + 2, 180, 160, SWP_NOZORDER);
+        if (g_capHint)    SetWindowPos(g_capHint,    NULL, cx + 506, r3y + 6, (innerW > 506 ? innerW - 506 : 0), 20, SWP_NOZORDER);
 
         int c2Y = cCapY + cCapH + 12;
         int c2H = H - c2Y - 46;
         if (c2H < 150) c2H = 150;
-        if (g_btnRefresh) SetWindowPos(g_btnRefresh, NULL, contentX + contentW - inP - 86, c2Y + 6, 86, 26, SWP_NOZORDER);
+        if (g_btnRefresh) SetWindowPos(g_btnRefresh, NULL, contentX + contentW - inP - 94, c2Y + 6, 94, 26, SWP_NOZORDER);
         if (g_hStatus)    SetWindowPos(g_hStatus, NULL, contentX + inP, c2Y + 46, contentW - inP * 2, c2H - 56, SWP_NOZORDER);
     }
 
@@ -1931,41 +2448,49 @@ static void LayoutChildren(HWND h) {
 
     // Page 2: 设备与驱动
     {
-        int c1Y = 70, c1H = 176;
-        int ax = contentX + inP, r1y = c1Y + 50, r2y = c1Y + 96;
-        if (g_advSwitch) SetWindowPos(g_advSwitch, NULL, ax,       r1y, 178, 34, SWP_NOZORDER);
-        if (g_btnVrMode) SetWindowPos(g_btnVrMode, NULL, ax + 190, r1y, 240, 34, SWP_NOZORDER);
-        if (g_btnPose)   SetWindowPos(g_btnPose,   NULL, ax,       r2y, 178, 34, SWP_NOZORDER);
-        if (g_btnLog)    SetWindowPos(g_btnLog,    NULL, ax + 190, r2y, 114, 34, SWP_NOZORDER);
-        if (g_btnDir)    SetWindowPos(g_btnDir,    NULL, ax + 316, r2y, 126, 34, SWP_NOZORDER);
-        if (g_devHint)   SetWindowPos(g_devHint,   NULL, ax,       c1Y + 142, contentW - inP * 2, 22, SWP_NOZORDER);
+        int c1Y = 70, c1H = 196;
+        int ax = contentX + inP, innerW = contentW - inP * 2;
+        int r1y = c1Y + 46, r2y = c1Y + 90;
+        if (g_advSwitch)   SetWindowPos(g_advSwitch,   NULL, ax,       r1y, 166, 34, SWP_NOZORDER);
+        if (g_btnVrMode)   SetWindowPos(g_btnVrMode,   NULL, ax + 176, r1y, 264, 34, SWP_NOZORDER);
+        if (g_btnCf20Pair) SetWindowPos(g_btnCf20Pair, NULL, ax + 450, r1y, 178, 34, SWP_NOZORDER);
+        if (g_btnPose)     SetWindowPos(g_btnPose,     NULL, ax,       r2y, 200, 34, SWP_NOZORDER);
+        if (g_btnDiag)     SetWindowPos(g_btnDiag,     NULL, ax + 210, r2y, 160, 34, SWP_NOZORDER);
+        if (g_btnOxr)      SetWindowPos(g_btnOxr,      NULL, ax + 380, r2y, 220, 34, SWP_NOZORDER);
+
+        int r3y = c1Y + 134;
+        if (g_lblAmdVr) SetWindowPos(g_lblAmdVr, NULL, ax,       r3y + 4, 196, 22, SWP_NOZORDER);
+        if (g_cbAmdVr)  SetWindowPos(g_cbAmdVr,  NULL, ax + 200, r3y,     innerW - 200, 140, SWP_NOZORDER);
+
+        if (g_devHint)  SetWindowPos(g_devHint,  NULL, ax,       c1Y + 168, innerW, 20, SWP_NOZORDER);
 
         int c2Y = c1Y + c1H + 14;
         int c2H = H - c2Y - 46;
-        if (c2H < 140) c2H = 140;
+        if (c2H < 120) c2H = 120;
         if (g_devLog) SetWindowPos(g_devLog, NULL, contentX + inP, c2Y + 48, contentW - inP * 2, c2H - 60, SWP_NOZORDER);
     }
 
     // Page 3: 设置与关于
     {
-        int c1Y = 70, c1H = 172;
-        int ax = contentX + inP;
-        if (g_chkAutoDesk) SetWindowPos(g_chkAutoDesk, NULL, ax,       c1Y + 50, 230, 24, SWP_NOZORDER);
-        if (g_chkAutoBoot) SetWindowPos(g_chkAutoBoot, NULL, ax + 246, c1Y + 50, 260, 24, SWP_NOZORDER);
+        int c1Y = 70, c1H = 132;
+        int ax = contentX + inP, innerW = contentW - inP * 2;
+        if (g_chkAutoDesk) SetWindowPos(g_chkAutoDesk, NULL, ax,       c1Y + 50, 246, 24, SWP_NOZORDER);
+        if (g_chkAutoBoot) SetWindowPos(g_chkAutoBoot, NULL, ax + 260, c1Y + 50, 270, 24, SWP_NOZORDER);
         for (int i = 0; i < 3; i++) if (g_themeRadio[i])
             SetWindowPos(g_themeRadio[i], NULL, ax + i * 165, c1Y + 86, 155, 24, SWP_NOZORDER);
-        if (g_lblAmdVr) SetWindowPos(g_lblAmdVr, NULL, ax,       c1Y + 126, 112, 22, SWP_NOZORDER);
-        if (g_cbAmdVr)  SetWindowPos(g_cbAmdVr,  NULL, ax + 116, c1Y + 122, contentW - inP * 2 - 116, 140, SWP_NOZORDER);
 
         int c2Y = c1Y + c1H + 14;
         int c2H = H - c2Y - 46;
-        if (c2H < 160) c2H = 160;
-        if (g_aboutEdit) SetWindowPos(g_aboutEdit, NULL, contentX + inP, c2Y + 48, contentW - inP * 2, c2H - 60, SWP_NOZORDER);
+        if (c2H < 180) c2H = 180;
+        if (g_btnCheckUpd)  SetWindowPos(g_btnCheckUpd,  NULL, ax,       c2Y + 48, 120, 32, SWP_NOZORDER);
+        if (g_btnGithubLog) SetWindowPos(g_btnGithubLog, NULL, ax + 132, c2Y + 48, 226, 32, SWP_NOZORDER);
+        if (g_lblUpdStatus) SetWindowPos(g_lblUpdStatus, NULL, ax + 370, c2Y + 55, (innerW > 370 ? innerW - 370 : 0), 22, SWP_NOZORDER);
+        if (g_aboutEdit)    SetWindowPos(g_aboutEdit,    NULL, contentX + inP, c2Y + 90, innerW, c2H - 102, SWP_NOZORDER);
     }
 
     // 底部状态栏
     if (g_hMsg) SetWindowPos(g_hMsg, NULL, contentX, H - 32, contentW, 22, SWP_NOZORDER);
-    InvalidateRect(h, NULL, TRUE);
+    InvalidateRect(h, NULL, FALSE);
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1988,9 +2513,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_navBtns[i] = Mk(h, L"BUTTON", navNames[i], BS_PUSHBUTTON, 0, 0, 10, 10, IDC_NAV_HOME + i, g_fontUi);
 
         // Page 0: 首页
-        g_btnStart     = Mk(h, L"BUTTON", L"启动VR模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START, g_fontBold);
+        g_btnStart     = Mk(h, L"BUTTON", L"启动 VR 模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START, g_fontBold);
+        g_btnStartDrop = Mk(h, L"BUTTON", L"▾",            BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START_DROP, g_fontBold);
         g_btnDesktop   = Mk(h, L"BUTTON", L"启动桌面模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DESKTOP, g_fontBold);
-        g_btnDeskPanel = Mk(h, L"BUTTON", L"投屏参数设置 →", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DESKTOP_PANEL, g_fontUi);
         g_mainSwitch   = Mk(h, L"BUTTON", L"切换到补丁模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_MAIN_SWITCH, g_fontBold);
         g_btnRefresh   = Mk(h, L"BUTTON", L"刷新状态", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_REFRESH, g_fontUi);
         g_hStatus      = Mk(h, L"EDIT",   L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_STATUS, NULL);
@@ -2041,13 +2566,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
 
         // Page 2: 设备与驱动
-        g_advSwitch = Mk(h, L"BUTTON", L"切换到原厂模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_SWITCH, g_fontBold);
-        g_btnVrMode = Mk(h, L"BUTTON", L"切回 VR 模式（修复显示屏模式）", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_VRMODE, g_fontBold);
-        g_btnPose   = Mk(h, L"BUTTON", L"手柄姿态微调（旋转）…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_POSE, g_fontUi);
-        g_btnLog    = Mk(h, L"BUTTON", L"打开驱动日志", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_LOG, g_fontUi);
-        g_btnDir    = Mk(h, L"BUTTON", L"打开驱动目录", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_DIR, g_fontUi);
-        g_devHint   = Mk(h, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_DEV_HINT, g_fontSub);
-        g_devLog    = Mk(h, L"EDIT",   L"提示：点击上方按钮执行驱动切换或显示模式修复，操作结果将在此处显示。",
+        g_advSwitch   = Mk(h, L"BUTTON", L"切换到原厂模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_SWITCH, g_fontBold);
+        g_btnVrMode   = Mk(h, L"BUTTON", HvFindGlassesDisplay() ? L"切换为直连模式" : L"切换为扩展模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_VRMODE, g_fontBold);
+        g_btnCf20Pair = Mk(h, L"BUTTON", L"3DoF 手柄手动配对…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DP_CF20PAIR, g_fontUi);
+        g_btnPose     = Mk(h, L"BUTTON", L"手柄姿态微调（旋转）…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_POSE, g_fontUi);
+        g_btnDiag     = Mk(h, L"BUTTON", L"导出诊断日志…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_DIAG, g_fontBold);
+        g_btnOxr      = Mk(h, L"BUTTON", L"OnlyLix的OpenXR 组件…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_OXR, g_fontUi);
+        g_lblAmdVr    = Mk(h, L"STATIC", L"SteamVR 非 N 卡兼容模式:", SS_LEFT, 0, 0, 10, 10, IDC_AMDVR_LBL, g_fontUi);
+        g_cbAmdVr     = Mk(h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 10, 10, IDC_AMDVR_MODE, g_fontUi);
+        SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案 A：扩展模式（默认，稳定兼容 A 卡/核显）");
+        SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案 B：实验性原生直连（性能更优，尝试 A 卡直连）");
+        SendMessageW(g_cbAmdVr, CB_SETCURSEL, GetAmdVrMode(), 0);
+        g_devHint     = Mk(h, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_DEV_HINT, g_fontSub);
+        g_devLog      = Mk(h, L"EDIT",   L"提示：点击上方按钮执行驱动切换、OnlyLix的OpenXR 管理或直连/扩展显示模式切换，操作结果将在此处显示。",
                          ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_DEV_LOG, NULL);
         SendMessageW(g_devLog, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
@@ -2062,17 +2593,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_themeRadio[i] = Mk(h, L"BUTTON", tn[i], BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
                                  0, 0, 10, 10, IDC_THEME_AUTO + i, g_fontUi);
         ThemeRefresh();
-        g_lblAmdVr = Mk(h, L"STATIC", L"非 N 卡 VR 模式:", SS_LEFT, 0, 0, 10, 10, IDC_AMDVR_LBL, g_fontUi);
-        g_cbAmdVr  = Mk(h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 10, 10, IDC_AMDVR_MODE, g_fontUi);
-        SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案A：扩展模式（默认，稳定兼容 A 卡/核显）");
-        SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案B：实验性原生直连（尝试让 SteamVR 接管 A 卡直连）");
-        SendMessageW(g_cbAmdVr, CB_SETCURSEL, GetAmdVrMode(), 0);
-        g_aboutEdit = Mk(h, L"EDIT", kChangelog, ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_ABOUT_EDIT, NULL);
+        g_btnCheckUpd  = Mk(h, L"BUTTON", L"检查更新", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_CHECK, g_fontBold);
+        g_btnGithubLog = Mk(h, L"BUTTON", L"前往 GitHub 查看完整日志", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_GITHUB, g_fontUi);
+        g_lblUpdStatus = Mk(h, L"STATIC", L"当前版本：v1.6.4", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_UPD_STATUS, g_fontSub);
+        g_aboutEdit    = Mk(h, L"EDIT", kChangelog, ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_ABOUT_EDIT, NULL);
         SendMessageW(g_aboutEdit, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
         // 底部反馈条
         g_hMsg = Mk(h, L"STATIC", L"就绪", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_MSG, g_fontSub);
 
+        UiApplyModernControls(h, g_dark);
         LayoutChildren(h);
         SwitchPage(h, 0);
         RefreshStatus();
@@ -2082,11 +2612,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TrayAdd(h, true);
         return 0;
     }
+    case WM_ERASEBKGND:
+        return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
+        HDC screenDc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
         int W = rc.right, H = rc.bottom;
+        if (W <= 0 || H <= 0) { EndPaint(h, &ps); return 0; }
+        HDC dc = CreateCompatibleDC(screenDc);
+        HBITMAP memBmp = CreateCompatibleBitmap(screenDc, W, H);
+        HGDIOBJ oldBmp = SelectObject(dc, memBmp);
+
+        FillRect(dc, &rc, g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1));
         const int contentX = kNavWidth + 18;
         const int contentW = W - kNavWidth - 36;
         EnsureFonts();
@@ -2110,31 +2648,34 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
         RECT br2 = { 18, 46, kNavWidth - 12, 66 };
-        DrawTextW(dc, L"Glass Lite v1.6.1", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, L"Glass Lite v1.6.4", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // 2) 右侧内容区顶部标题栏 + 运行态胶囊
+        // 2) 右侧内容区顶部标题栏 + 运行态胶囊（使用缓存，零进程快照开销）
         const wchar_t* pageTitles[4] = { L"首页概览", L"桌面投屏与空间设置", L"设备与驱动管理", L"常规设置与关于" };
         const wchar_t* pageSubs[4]   = {
-            L"一键切换 SteamVR 与独立 3DoF 桌面模式，实时监控头显状态",
+            L"一键切换 SteamVR / OnlyLix的OpenXR 与独立 3DoF 桌面模式，实时监控头显状态",
             L"勾选投屏屏幕（支持多屏弧面），所有参数实时热生效",
-            L"驱动模式切换、VR 显示修复、手柄姿态校准与日志诊断",
+            L"驱动模式切换、OnlyLix的OpenXR 检测配置、VR 显示修复与日志诊断",
             L"开机自启、主题外观切换与版本更新记录"
         };
         SelectObject(dc, g_fontTitle);
         SetTextColor(dc, ThText());
-        RECT pt = { contentX, 14, contentX + contentW - 160, 42 };
+        RECT pt = { contentX, 14, contentX + contentW - 210, 42 };
         DrawTextW(dc, pageTitles[g_curPage], -1, &pt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
-        RECT psb = { contentX, 42, contentX + contentW - 160, 62 };
+        RECT psb = { contentX, 42, contentX + contentW - 210, 62 };
         DrawTextW(dc, pageSubs[g_curPage], -1, &psb, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
 
-        bool vr = SteamVrRunning(), desk = DeskRunning();
-        const wchar_t* pillTxt = desk ? L"● 桌面模式运行中" : (vr ? L"● SteamVR 运行中" : L"○ 空闲待机");
-        COLORREF pillBg = desk ? ThGreen() : (vr ? ThAccent() : ThBtn());
-        COLORREF pillFg = (desk || vr) ? RGB(255, 255, 255) : ThSub();
-        DrawPill(dc, contentX + contentW - 148, 22, 148, 28, pillBg, pillFg, pillTxt);
+        RefreshRunStateCache(false);
+        bool svr = g_cachedSvr, oxr = g_cachedOxr, desk = g_cachedDesk;
+        const wchar_t* pillTxt = svr ? L"● SteamVR 运行中"
+                               : (oxr ? L"● OnlyLix的OpenXR 运行中"
+                               : (desk ? L"● 桌面模式运行中" : L"○ 空闲待机"));
+        COLORREF pillBg = (svr || oxr) ? ThAccent() : (desk ? ThGreen() : ThBtn());
+        COLORREF pillFg = (desk || svr || oxr) ? RGB(255, 255, 255) : ThSub();
+        DrawPill(dc, contentX + contentW - 196, 22, 196, 28, pillBg, pillFg, pillTxt);
 
         // 3) 当前页卡片
         if (g_curPage == 0) {
@@ -2143,24 +2684,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int c2Y = cCapY + cCapH + 12;
             int c2H = H - c2Y - 46; if (c2H < 150) c2H = 150;
             DrawCard(dc, contentX, c1Y,   contentW, c1H,   L"快速启动");
-            DrawCard(dc, contentX, cCapY, contentW, cCapH, L"眼镜视角截屏与录屏（桌面模式 / SteamVR 通用）");
+            DrawCard(dc, contentX, cCapY, contentW, cCapH, L"眼镜视角截屏与录屏（桌面模式 / SteamVR / OnlyLix的OpenXR）");
             DrawCard(dc, contentX, c2Y,   contentW, c2H,   L"设备与运行状态");
         } else if (g_curPage == 1) {
             DpPaintPage(dc, contentX, contentW, H);
         } else if (g_curPage == 2) {
-            int c1Y = 70, c1H = 176;
+            int c1Y = 70, c1H = 196;
             int c2Y = c1Y + c1H + 14;
-            int c2H = H - c2Y - 46; if (c2H < 140) c2H = 140;
-            DrawCard(dc, contentX, c1Y, contentW, c1H, L"驱动与显示模式维护");
+            int c2H = H - c2Y - 46; if (c2H < 120) c2H = 120;
+            DrawCard(dc, contentX, c1Y, contentW, c1H, L"驱动、OnlyLix的OpenXR 与显示模式维护");
             DrawCard(dc, contentX, c2Y, contentW, c2H, L"操作日志与诊断结果");
         } else if (g_curPage == 3) {
-            int c1Y = 70, c1H = 172;
+            int c1Y = 70, c1H = 132;
             int c2Y = c1Y + c1H + 14;
-            int c2H = H - c2Y - 46; if (c2H < 160) c2H = 160;
+            int c2H = H - c2Y - 46; if (c2H < 180) c2H = 180;
             DrawCard(dc, contentX, c1Y, contentW, c1H, L"启动与外观");
-            DrawCard(dc, contentX, c2Y, contentW, c2H, L"关于与更新日志");
+            DrawCard(dc, contentX, c2Y, contentW, c2H, L"关于与更新");
         }
 
+        BitBlt(screenDc, ps.rcPaint.left, ps.rcPaint.top,
+               ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+               dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(dc, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(dc);
         EndPaint(h, &ps);
         return 0;
     }
@@ -2184,9 +2731,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (LOWORD(l) == WM_RBUTTONUP) {
             HMENU m = CreatePopupMenu();
             AppendMenuW(m, MF_STRING, IDC_TRAY_SHOW, L"显示主界面");
-            bool desk = DeskRunning(), vr = SteamVrRunning();
+            bool desk = DeskRunning(), svr = SteamVrRunning(), oxr = OpenXrRunning();
             {
-                std::wstring st = desk ? L"状态：桌面模式运行中" : (vr ? L"状态：SteamVR 运行中" : L"状态：空闲");
+                std::wstring st = desk ? L"状态：桌面模式运行中"
+                                : (svr ? L"状态：VR 模式（SteamVR）运行中"
+                                : (oxr ? L"状态：VR 模式（OnlyLix的OpenXR）运行中" : L"状态：空闲"));
                 AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st.c_str());
             }
             AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -2197,22 +2746,76 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DestroyMenu(m);
             if (cmd == IDC_TRAY_SHOW) { ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); }
             else if (cmd == IDC_TRAY_EXIT) {
+                g_exitingClient = true;
+                g_wasOpenXrRunning = false;
                 VrCap::StopRecording();
                 if (DeskRunning()) StopDesktop();
+                OpenXrStopClient();
                 DpShutdownVirtualDisplays();
                 DestroyWindow(h);
             }
         }
         return 0;
+    case WM_APP_UPD_RESULT: {
+        UpdCheckResult* res = (UpdCheckResult*)l;
+        if (res) {
+            if (g_btnCheckUpd) EnableWindow(g_btnCheckUpd, TRUE);
+            if (res->ok) {
+                if (res->hasNewer) {
+                    std::wstring st = L"发现新版本：" + res->latestTag + L"（当前 v" + kClientVer + L"）";
+                    if (g_lblUpdStatus) SetWindowTextW(g_lblUpdStatus, st.c_str());
+                    SetMsg(st);
+                    std::wstring ask = st + L"\n\n是否立即前往 GitHub Release 页面下载？";
+                    if (MessageBoxW(h, ask.c_str(), L"HwVRGlassLite 检查更新", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                        ShellExecuteW(NULL, L"open", res->releaseUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
+                    }
+                } else {
+                    std::wstring st = L"已是最新版本（" + res->latestTag + L"）";
+                    if (g_lblUpdStatus) SetWindowTextW(g_lblUpdStatus, st.c_str());
+                    SetMsg(st);
+                }
+            } else {
+                if (g_lblUpdStatus) SetWindowTextW(g_lblUpdStatus, L"检查更新失败（可点右侧跳转 GitHub）");
+                SetMsg(res->err);
+            }
+            delete res;
+        }
+        return 0;
+    }
     case WM_TIMER:
         if (w == IDC_TIMER) {
+            bool oxrNow = OpenXrIsRunning();
+            if (g_wasOpenXrRunning && !oxrNow && !g_exitingClient && !SteamVrRunning() && !DeskRunning()) {
+                g_wasOpenXrRunning = false;
+                OpenXrRestoreSteamVrRuntime(nullptr);
+                std::wstring deskErr;
+                if (LaunchDesktopModeProcess(deskErr)) {
+                    SetMsg(L"检测到 OnlyLix的OpenXR 已退出，已恢复 SteamVR OpenXR 运行时并自动开启桌面模式");
+                } else {
+                    SetMsg(L"检测到 OnlyLix的OpenXR 已退出，已恢复 SteamVR OpenXR 运行时（自动切桌面模式未就绪：" + deskErr + L"）");
+                }
+            } else {
+                g_wasOpenXrRunning = oxrNow;
+            }
+            Cf20AutoPairSetPaused(SteamVrRunning() || oxrNow || DeskRunning());
+            {
+                std::wstring oxrNote;
+                OpenXrTickAutoSwitch(&oxrNote);
+                if (!oxrNote.empty()) SetMsg(oxrNote);
+            }
             RefreshStatus();
             UpdateModeButtons();
+            static ULONGLONG lastGuardTick = 0;
+            ULONGLONG nowTick = GetTickCount64();
+            if (lastGuardTick == 0 || nowTick - lastGuardTick >= 10000ULL) {
+                lastGuardTick = nowTick;
+                EnforcePatchModeGuard();
+            }
             static bool autoTried = false;
             if (!autoTried) {
                 autoTried = true;
                 if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str())
-                    && !DeskRunning() && !SteamVrRunning()) {
+                    && !DeskRunning() && !SteamVrRunning() && !OpenXrRunning()) {
                     PostMessageW(h, WM_COMMAND, IDC_DESKTOP, 0);
                 }
             }
@@ -2225,30 +2828,112 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     case WM_COMMAND: {
         int id = LOWORD(w);
-        if (DpHandleCommand(h, w)) return 0;
+        if (DpHandleCommand(h, w)) {
+            return 0;
+        }
         std::wstring msg;
         switch (id) {
         case IDC_NAV_HOME: SwitchPage(h, 0); return 0;
         case IDC_NAV_DESK: SwitchPage(h, 1); return 0;
         case IDC_NAV_DEV:  SwitchPage(h, 2); return 0;
         case IDC_NAV_SET:  SwitchPage(h, 3); return 0;
-        case IDC_DESKTOP_PANEL: SwitchPage(h, 1); return 0;
         case IDC_REFRESH: RefreshStatus(); SetMsg(L"状态已刷新"); return 0;
         case IDC_START: {
-            bool vrR = SteamVrRunning(), deskR = DeskRunning();
-            if (vrR) {
+            bool svrR = SteamVrRunning(), oxrR = OpenXrRunning();
+            if (svrR) {
                 std::wstring r;
-                if (KillSteamVr(r)) SetMsg(L"已关闭 SteamVR");
+                if (KillSteamVr(r)) SetMsg(L"已关闭 VR 模式（SteamVR）");
                 else SetMsg(L"部分进程无法结束（权限不足）");
-                Sleep(1200); RefreshStatus(); UpdateModeButtons(); return 0;
+                Sleep(1200);
+                RefreshStatus(); UpdateModeButtons(); return 0;
             }
-            if (deskR) StopDesktop();
-            if (GetDrvState() != DS_PATCHED) {
-                MessageBoxW(h, L"当前不是补丁模式：请先在「设备与驱动」中切换到补丁模式后再启动。",
-                            L"HwVRGlassLite", MB_OK | MB_ICONINFORMATION);
-                return 0;
+            if (oxrR) {
+                g_wasOpenXrRunning = false;
+                SetMsg(L"正在关闭 VR 模式（OnlyLix的OpenXR）并恢复 SteamVR OpenXR 运行时…"); UpdateWindow(g_hMsg);
+                OpenXrStopClient();
+                SetMsg(L"正在切回扩展模式并自动开启桌面模式…"); UpdateWindow(g_hMsg);
+                std::wstring deskErr;
+                if (LaunchDesktopModeProcess(deskErr)) {
+                    SetMsg(L"已关闭 VR 模式（OnlyLix的OpenXR），已恢复 SteamVR 运行时并自动开启桌面模式");
+                } else {
+                    SetMsg(L"已关闭 VR 模式（OnlyLix的OpenXR），但自动开启桌面模式失败：" + deskErr);
+                }
+                RefreshStatus(); UpdateModeButtons(); return 0;
             }
-            StartSteamVr(msg); SetMsg(msg); RefreshStatus(); UpdateModeButtons(); return 0;
+            int pick = ReadVrLaunchMode(); // 0=启动时选择 1=固定SteamVR 2=固定OpenXR
+            if (pick == 0) {
+                HMENU pm = CreatePopupMenu();
+                AppendMenuW(pm, MF_STRING, IDM_VR_PICK_STEAMVR, L"启动 SteamVR（OpenVR / 6DoF & 3DoF）");
+                AppendMenuW(pm, MF_STRING, IDM_VR_PICK_OPENXR,  L"启动 OnlyLix的OpenXR（Huawei-Vrglass-Runtime）");
+                RECT rcBtn = {0}; GetWindowRect(g_btnStart, &rcBtn);
+                int sel = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                              rcBtn.left, rcBtn.bottom + 2, 0, h, NULL);
+                DestroyMenu(pm);
+                if (sel == IDM_VR_PICK_STEAMVR) pick = 1;
+                else if (sel == IDM_VR_PICK_OPENXR) pick = 2;
+                else return 0;
+            }
+            if (pick == 1) {
+                if (GetDrvState() != DS_PATCHED) {
+                    MessageBoxW(h, L"当前不是补丁模式：请先在「设备与驱动」中切换到补丁模式后再启动 SteamVR。",
+                                L"HwVRGlassLite", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                g_wasOpenXrRunning = false;
+                if (DeskRunning()) StopDesktop();
+                if (OpenXrRunning()) OpenXrStopClient();
+                StartSteamVr(msg);
+                if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                SetMsg(msg); RefreshStatus(); UpdateModeButtons(); return 0;
+            } else {
+                // 仅在启动 OpenXR 且未检测到组件时提示配置/下载
+                if (OpenXrFindHuaweiDir().empty()) {
+                    std::wstring note;
+                    bool located = OpenXrPromptInstallOrLocate(h, &note);
+                    if (!note.empty()) SetMsg(note);
+                    RefreshStatus();
+                    if (!located) return 0;
+                }
+                if (DeskRunning()) StopDesktop();
+                if (SteamVrRunning()) {
+                    std::wstring rr; KillSteamVr(rr);
+                    SetMsg(L"正在关闭 SteamVR…"); UpdateWindow(g_hMsg);
+                    Sleep(800);
+                }
+                Cf20AutoPairSetPaused(true);
+                SetMsg(L"正在切换头显为扩展模式并启动 VR 模式（OnlyLix的OpenXR）…"); UpdateWindow(g_hMsg);
+                if (!OpenXrStartClient(msg)) {
+                    MessageBoxW(h, msg.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                }
+                if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                SetMsg(msg);
+                RefreshStatus(); UpdateModeButtons(); return 0;
+            }
+        }
+        case IDC_START_DROP: {
+            int curMode = ReadVrLaunchMode();
+            HMENU pm = CreatePopupMenu();
+            AppendMenuW(pm, MF_STRING | (curMode == 0 ? MF_CHECKED : 0), IDM_VR_ASK,     L"启动时选择（SteamVR / OnlyLix的OpenXR）");
+            AppendMenuW(pm, MF_STRING | (curMode == 1 ? MF_CHECKED : 0), IDM_VR_STEAMVR, L"固定启动 SteamVR");
+            AppendMenuW(pm, MF_STRING | (curMode == 2 ? MF_CHECKED : 0), IDM_VR_OPENXR,  L"固定启动 OnlyLix的OpenXR");
+            RECT rcBtn = {0}; GetWindowRect(g_btnStart, &rcBtn);
+            int sel = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                          rcBtn.left, rcBtn.bottom + 2, 0, h, NULL);
+            DestroyMenu(pm);
+            if (sel == IDM_VR_ASK) {
+                SaveVrLaunchMode(0);
+                SetMsg(L"VR 启动方式已设为：每次启动时选择（SteamVR / OnlyLix的OpenXR）");
+                UpdateModeButtons();
+            } else if (sel == IDM_VR_STEAMVR) {
+                SaveVrLaunchMode(1);
+                SetMsg(L"VR 启动方式已设为：固定启动 SteamVR");
+                UpdateModeButtons();
+            } else if (sel == IDM_VR_OPENXR) {
+                SaveVrLaunchMode(2);
+                SetMsg(L"VR 启动方式已设为：固定启动 OnlyLix的OpenXR");
+                UpdateModeButtons();
+            }
+            return 0;
         }
         case IDC_STOP: {
             std::wstring r;
@@ -2277,27 +2962,50 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetMsg(L"外观主题已更新");
             return 0;
         }
+        case IDC_OXR_MODE:
+        case IDC_OXR_3DOF:
+            return 0;
+        case IDC_UPD_CHECK: {
+            if (g_btnCheckUpd) EnableWindow(g_btnCheckUpd, FALSE);
+            if (g_lblUpdStatus) SetWindowTextW(g_lblUpdStatus, L"正在连接 GitHub 检查更新…");
+            SetMsg(L"正在检查 GitHub 最新版本…");
+            UiCheckGithubUpdateAsync(h, kClientVer);
+            return 0;
+        }
+        case IDC_UPD_GITHUB: {
+            ShellExecuteW(NULL, L"open", L"https://github.com/fkun1754/HwVRGlassLite/releases", NULL, NULL, SW_SHOWNORMAL);
+            SetMsg(L"已打开 GitHub Releases 页面");
+            return 0;
+        }
         case IDC_AMDVR_MODE: {
             if (HIWORD(w) == CBN_SELCHANGE && g_cbAmdVr) {
                 int sel = (int)SendMessageW(g_cbAmdVr, CB_GETCURSEL, 0, 0);
                 SaveAmdVrMode(sel == 1 ? 1 : 0);
                 SetMsg(sel == 1
-                    ? L"已切换非 N 卡 VR 模式：方案B（实验性原生直连，重启 SteamVR 生效）"
-                    : L"已切换非 N 卡 VR 模式：方案A（扩展模式，重启 SteamVR 生效）");
+                    ? L"已切换 SteamVR 非 N 卡兼容模式：方案 B（实验性原生直连，性能更优，重启 SteamVR 生效）"
+                    : L"已切换 SteamVR 非 N 卡兼容模式：方案 A（扩展模式，重启 SteamVR 生效）");
             }
             return 0;
         }
         case IDC_DESKTOP: {
-            if (DeskRunning()) { StopDesktop(); SetMsg(L"已关闭桌面模式"); RefreshStatus(); UpdateModeButtons(); return 0; }
+            if (DeskRunning()) {
+                StopDesktop();
+                SetMsg(L"已关闭桌面模式"); RefreshStatus(); UpdateModeButtons(); return 0;
+            }
             if (SteamVrRunning()) {
                 std::wstring rr; KillSteamVr(rr);
                 SetMsg(L"正在关闭 SteamVR…"); UpdateWindow(g_hMsg);
+            }
+            if (OpenXrRunning()) {
+                g_wasOpenXrRunning = false;
+                OpenXrStopClient();
+                SetMsg(L"正在关闭 OnlyLix的OpenXR 模式…"); UpdateWindow(g_hMsg);
             }
             SetMsg(L"正在把眼镜屏切回扩展模式…"); UpdateWindow(g_hMsg);
             {
                 std::wstring note;
                 if (!HvEnsureGlassesDisplay(note)) {
-                    std::wstring m = L"桌面模式没启动：眼镜屏没有回到 Windows 桌面。\n\n" + note +
+                    std::wstring m = L"桌面模式没启动：眼镜屏未能切换为扩展模式。\n\n" + note +
                                      L"\n\n临时办法：拔插一次眼镜的 USB-C 线（或重启眼镜），再点一次「启动桌面模式」。";
                     MessageBoxW(h, m.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
                     SetMsg(L"眼镜屏未就绪，桌面模式未启动（详见 display_switch.log）");
@@ -2321,6 +3029,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             } else {
                 SetMsg(L"已启动桌面模式：可在左侧「桌面投屏」页勾选多屏与实时调节参数");
                 UpdateModeButtons();
+                RefreshStatus();
             }
             return 0;
         }
@@ -2338,11 +3047,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
             SetMsg(GetDrvState() == DS_PATCHED ? L"已切换到补丁模式（内置震动翻译）" : L"已切换到原厂模式");
             RefreshStatus(); return 0;
-        case IDC_ADV_VRMODE:
-            FixVrDisplayMode(msg);
-            if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
-            SetMsg(L"已执行 VR 显示模式修复");
-            RefreshStatus(); return 0;
+        case IDC_ADV_VRMODE: {
+            bool wasExt = HvFindGlassesDisplay();
+            if (wasExt) {
+                SetMsg(L"正在切换为直连模式…"); UpdateWindow(g_hMsg);
+                SwitchToDirectMode(msg);
+                if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                SetMsg(L"已请求切换为直连模式（SteamVR 启动后接管头显）");
+            } else {
+                SetMsg(L"正在切换为扩展模式…"); UpdateWindow(g_hMsg);
+                bool ok = SwitchToExtendedMode(msg);
+                if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                SetMsg(ok ? L"已切换为扩展模式" : L"切换为扩展模式失败（详见下方日志）");
+            }
+            RefreshStatus();
+            UpdateModeButtons();
+            return 0;
+        }
         case IDC_ADV_POSE:
         case IDC_POSE_BTN:
             CloseSecondaryWindows(); OpenPoseWindow(h); return 0;
@@ -2352,6 +3073,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case IDC_ADV_DIR:
         case IDC_OPENDIR:
             ShellExecuteW(NULL, L"open", DriverDir().c_str(), NULL, NULL, SW_SHOWNORMAL); return 0;
+        case IDC_ADV_DIAG: {
+            std::wstring zipPath, summary;
+            SetMsg(L"正在采集系统、USB、显卡、注册表与全部日志并打包…"); UpdateWindow(g_hMsg);
+            if (DiagExport::ExportBundle(h, true, zipPath, summary)) {
+                if (g_devLog) SetWindowTextW(g_devLog, summary.c_str());
+                SetMsg(L"诊断日志已导出：" + zipPath);
+                std::wstring sel = L"/select,\"" + zipPath + L"\"";
+                ShellExecuteW(NULL, L"open", L"explorer.exe", sel.c_str(), NULL, SW_SHOWNORMAL);
+            } else {
+                SetMsg(summary);
+            }
+            return 0;
+        }
+        case IDC_ADV_OXR: {
+            std::wstring note;
+            OpenXrPromptInstallOrLocate(h, &note);
+            if (!note.empty()) {
+                SetMsg(note);
+                if (g_devLog) SetWindowTextW(g_devLog, note.c_str());
+            }
+            RefreshStatus();
+            return 0;
+        }
         case IDC_CAP_VIEW:
         case IDC_CAP_ASPECT:
         case IDC_CAP_QUAL:
@@ -2400,40 +3144,53 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 } else {
                     SetMsg(L"SteamVR 截屏失败：" + err);
                 }
+            } else if (OpenXrIsRunning()) {
+                VrCapCfg cc = ReadCapCfg();
+                std::wstring saved, err, srcDesc;
+                SetMsg(L"正在抓取 OnlyLix的OpenXR 眼镜视角画面…"); UpdateWindow(g_hMsg);
+                if (VrCap::TakeOpenXrScreenshot(cc, saved, err, &srcDesc)) {
+                    WritePrivateProfileStringW(L"capture", L"last_file", saved.c_str(), CapIniPath().c_str());
+                    size_t p = saved.find_last_of(L"\\/");
+                    std::wstring base = (p == std::wstring::npos ? saved : saved.substr(p + 1));
+                    SetMsg(L"OnlyLix的OpenXR 截屏已保存" + (srcDesc.empty() ? L"" : (L"（" + srcDesc + L"）")) + L"：" + base);
+                } else {
+                    SetMsg(L"OnlyLix的OpenXR 截屏失败：" + err);
+                }
             } else {
-                SetMsg(L"请先启动「桌面模式」或「VR 模式」后再进行眼镜视角截屏");
+                SetMsg(L"请先启动「桌面模式」或「VR 模式（SteamVR / OnlyLix的OpenXR）」后再进行眼镜视角截屏");
             }
             return 0;
         }
         case IDC_CAP_REC: {
             SaveCapCfgFromUi();
             if (VrCap::IsRecording()) {
-                SetMsg(L"正在停止 SteamVR 录屏并封装 MP4…"); UpdateWindow(g_hMsg);
+                SetMsg(L"正在停止录屏并封装 MP4…"); UpdateWindow(g_hMsg);
                 VrCap::StopRecording();
                 std::wstring f = VrCap::LastFile();
                 if (!f.empty()) {
                     WritePrivateProfileStringW(L"capture", L"last_file", f.c_str(), CapIniPath().c_str());
                     size_t p = f.find_last_of(L"\\/");
-                    SetMsg(L"SteamVR 录屏已保存：" + (p == std::wstring::npos ? f : f.substr(p + 1)));
+                    SetMsg(L"眼镜视角录屏已保存：" + (p == std::wstring::npos ? f : f.substr(p + 1)));
                 } else {
-                    SetMsg(L"SteamVR 录屏已停止");
+                    SetMsg(L"录屏已停止");
                 }
                 HomeCapHandleTimer(h);
                 return 0;
             }
-            if (DeskRunning()) {
-                WritePrivateProfileStringW(L"debug", L"cmd", L"rec_toggle", CapIniPath().c_str());
-                SetMsg(g_homeRecOn ? L"正在停止桌面模式录屏…" : L"正在启动桌面模式录屏…");
-            } else if (SteamVrRunning()) {
+            if (DeskRunning() || SteamVrRunning() || OpenXrIsRunning()) {
                 VrCapCfg cc = ReadCapCfg();
                 if (VrCap::StartRecording(cc, h)) {
-                    SetMsg(L"● SteamVR 眼镜视角录屏已开始");
+                    if (!DeskRunning() && !SteamVrRunning() && OpenXrIsRunning()) {
+                        SetMsg(L"● OnlyLix的OpenXR 眼镜视角录屏已开始（切换 VR / 桌面模式不断流）");
+                    } else {
+                        SetMsg(L"● 眼镜视角录屏已开始（切换 VR / 桌面模式不断流）");
+                    }
                     HomeCapHandleTimer(h);
                 } else {
-                    SetMsg(L"启动 SteamVR 录屏线程失败");
+                    SetMsg(L"启动录屏线程失败");
                 }
             } else {
-                SetMsg(L"请先启动「桌面模式」或「VR 模式」后再进行眼镜视角录屏");
+                SetMsg(L"请先启动「桌面模式」或「VR 模式（SteamVR / OnlyLix的OpenXR）」后再进行眼镜视角录屏");
             }
             return 0;
         }
@@ -2447,13 +3204,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_ENDSESSION:
         if (w) {
+            g_exitingClient = true;
+            g_wasOpenXrRunning = false;
             VrCap::StopRecording();
             if (DeskRunning()) StopDesktop();
+            OpenXrStopClient();
             DpShutdownVirtualDisplays();
         }
         return 0;
     case WM_DESTROY:
+        g_exitingClient = true;
+        g_wasOpenXrRunning = false;
         VrCap::StopRecording();
+        OpenXrStopClient();
         DpShutdownVirtualDisplays();
         KillTimer(h, IDC_TIMER);
         KillTimer(h, IDC_TIMER_DP);
@@ -2590,6 +3353,8 @@ static int RunCli(int argc, wchar_t** argv) {
         std::wstring m; StartSteamVr(m); result = m + L"\r\n";
     } else if (cmd == L"--stop-vr") {
         std::wstring r; bool ok = KillSteamVr(r); result = (ok ? L"已关闭 SteamVR\r\n" : L"部分未能关闭\r\n") + r;
+    } else if (cmd == L"--export-diag") {
+        std::wstring zp, sm; DiagExport::ExportBundle(NULL, false, zp, sm); result = sm + L"\r\n";
     } else if (cmd == L"--autostart") {
         bool on = !(argc > 2 && _wcsicmp(argv[2], L"off") == 0);
         SetBootAutostart(on);
@@ -2632,7 +3397,21 @@ static int RunCli(int argc, wchar_t** argv) {
         if (DeskRunning()) { StopDesktop(); result += L"已关闭桌面模式\r\n"; }
         std::wstring m; StartSteamVr(m); result += m + L"\r\n";
     } else if (cmd == L"--register") {
-        std::wstring m; RegisterDriver(false, m); result = m;
+        // 首次安装：记住原厂目录并从本机官方组件提取原厂驱动；若当前已是补丁模式则同步登记驱动
+        std::wstring off = OfficialDir();
+        if (!off.empty()) SaveOfficialDir(off);
+        std::wstring m, extNote;
+        EnsureOfficialDriverExtracted(&extNote);
+        if (!extNote.empty()) m += extNote + L"\r\n";
+        if (GetDrvState() == DS_PATCHED) {
+            std::wstring rm; RegisterDriver(false, rm);
+            m += rm;
+            std::wstring gm; EnforcePatchModeGuard(&gm);
+            if (!gm.empty()) m += gm;
+        } else {
+            m += L"安装完成；可在客户端「首页」或「设备与驱动」中手动切换到补丁模式。\r\n";
+        }
+        result = m;
     } else if (cmd == L"--unregister") {
         std::wstring m; RegisterDriver(true, m); result = m;
     } else if (cmd == L"--haptic") {
@@ -2744,6 +3523,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
     }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    UiInitDarkModeSupport();
+    EnsureOfficialDriverExtracted(nullptr);
     LoadTheme();
     RebuildBrushes();
 
@@ -2760,8 +3541,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
     { INITCOMMONCONTROLSEX icc = { sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES }; InitCommonControlsEx(&icc); }   // 滑条控件
 
     HWND h = CreateWindowExW(0, wc.lpszClassName, kTitle,
-                             WS_OVERLAPPEDWINDOW,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 940, 710, NULL, NULL, hInst, NULL);
+                             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 960, 716, NULL, NULL, hInst, NULL);
     if (!h) return 1;
     CenterWindow(h);
     if (g_startInTray) {
@@ -2771,8 +3552,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
         ShowWindow(h, SW_SHOW);
         UpdateWindow(h);
     }
+    Cf20AutoPairStart(ExeDir() + L"\\desktop-mode\\desktop_mode.ini");
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    Cf20AutoPairStop();
     CoUninitialize();
     return (int)msg.wParam;
 }

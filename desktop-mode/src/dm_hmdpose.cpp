@@ -1,6 +1,7 @@
 // dm_hmdpose.cpp
 #include "dm_hmdpose.h"
 #include "dm_log.h"
+#include "hmd_hidfix.h"
 #include <stdio.h>
 #include <cmath>
 #include <string>
@@ -39,6 +40,10 @@ static std::vector<std::wstring> BuildHmdCandidates() {
     return v;
 }
 
+static ULONGLONG g_hmdStartMs = 0;
+static ULONGLONG g_hmdLastRetryMs = 0;
+static int g_hmdRetries = 0;
+
 bool DmHmdPose::Start() {
     DmLog("姿态源：开始加载官方 Hmd.dll");
     if (dll) return true;
@@ -58,6 +63,10 @@ bool DmHmdPose::Start() {
     dll = LoadLibraryW(L"Hmd.dll");
     if (!dll) { DmLog("加载 Hmd.dll 失败（err=%lu）", GetLastError()); return false; }
 
+    // 关键修复：在调用 createHmdDriver / enableHmdImu 前安装 HID 接口过滤补丁，
+    // 防止 Hmd.dll 误开 CV10 非 IMU HID 接口导致 3DoF 姿态全 0
+    bool hidFixOk = hmd_hidfix::Install(dll);
+
     crtFn = (void*)GetProcAddress(dll, "createHmdDriver");
     rawFn = (void*)GetProcAddress(dll, "getRawPose");
     imuFn = (void*)GetProcAddress(dll, "enableHmdImu");
@@ -65,7 +74,11 @@ bool DmHmdPose::Start() {
 
     if (crtFn) drv = ((PFN_Create)crtFn)();
     if (imuFn) ((PFN_Void)imuFn)();
-    DmLog("姿态源：已加载 官方 Hmd.dll (driver=%p rawPose=%p)", drv, rawFn);
+    g_hmdStartMs = GetTickCount64();
+    g_hmdLastRetryMs = g_hmdStartMs;
+    g_hmdRetries = 0;
+    DmLog("姿态源：已加载 官方 Hmd.dll (driver=%p rawPose=%p hidfix=%d skipped=%ld)",
+          drv, rawFn, hidFixOk ? 1 : 0, (long)hmd_hidfix::SkippedCount());
     return true;
 }
 
@@ -110,6 +123,17 @@ bool DmHmdPose::ReadRaw(float acc[3], float gyro[3], float mag[3], float* t, flo
     // 加速度模长应接近 9.8（重力）。远离这个量级说明没数据。
     float n = sqrtf(buf[0] * buf[0] + buf[1] * buf[1] + buf[2] * buf[2]);
     bool have = (n > 5.0f && n < 20.0f);
+    if (!have && imuFn) {
+        ULONGLONG now = GetTickCount64();
+        if (g_hmdRetries < 5 && (now - g_hmdLastRetryMs) >= 1500ULL) {
+            g_hmdLastRetryMs = now;
+            g_hmdRetries++;
+            if (dll) hmd_hidfix::Install(dll);
+            ((PFN_Void)imuFn)();
+            DmLog("姿态源：IMU 尚无数据，重试 enableHmdImu #%d (hid_skipped=%ld)",
+                  g_hmdRetries, (long)hmd_hidfix::SkippedCount());
+        }
+    }
     ok = have ? 1 : 0;
     return have;
 }

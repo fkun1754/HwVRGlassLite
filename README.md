@@ -17,8 +17,9 @@
   - **头手交互**：头部小白点准星（防抖与静置自动隐藏）+ 双目裸手捏合手势与 21 关节 3D 骨架
 - **透视与 VR 模式**
   - 桌面模式与 SteamVR 模式采用同源 D3D11 GPU 鱼眼立体校正透视管线（8.4° 仰俯校准、AGC 曝光优化、Gamma 1.5 色调），支持 `Ctrl+Alt+P` 一键在透视与上次背景之间切换
-  - 原厂驱动 ⇄ 补丁驱动一键切换（切换前自动询问并关闭 SteamVR / Steam），与官方助手共存（切补丁时临时屏蔽，切回原厂自动恢复）
-  - 震动模式（透传 / 翻译 / 静音）、手柄姿态微调、原生亮度调节、VR 视角截图与录屏
+  - **合规驱动架构**：安装包与仓库均不内置华为原厂私有驱动；首次安装或运行时自动检测本机已安装的 Steam「HUAWEI VR Glass 6DoF Driver」或华为官方 PC 助手并自动提取，补丁模式仅屏蔽官方组件而不卸载，切回原厂即可恢复
+  - **外置 OnlyLix的OpenXR 联动与防冲突**：支持可选外置 [OnlyLix的OpenXR（Huawei-Vrglass-Runtime）](https://github.com/OnlyLix/Huawei-Vrglass-Runtime/releases)，启动时自动切为扩展模式，退出后自动恢复 SteamVR OpenXR 运行时并切回桌面模式；兼容截屏/录屏，并以非提权方式启动 SteamVR 避免 OpenXR 应用权限拒绝
+  - 直连模式 ⇄ 扩展模式一键互切、SteamVR 非 N 卡兼容模式（方案 A 扩展 / 方案 B 实验性原生直连，性能更优）、震动模式（透传 / 翻译 / 静音）、手柄姿态微调、原生亮度调节、VR 视角截图与录屏
 
 ## 构建
 
@@ -33,20 +34,21 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 ## 下载 / 安装
 
-安装包在 [Releases](https://github.com/fkun1754/HwVRGlassLite/releases) 发布，内置驱动（补丁驱动、原厂备份、渲染资源、透视参数）与桌面模式，可独立安装。
+安装包在 [Releases](https://github.com/fkun1754/HwVRGlassLite/releases) 发布，内置轻量客户端、补丁组件、渲染资源、透视参数与桌面模式，**不内置华为原厂私有驱动**。首次安装或运行时会自动检测本机已安装的 Steam「HUAWEI VR Glass 6DoF Driver」或华为官方 PC 助手并自动提取。
 
 - 新装默认目录：`C:\Program Files\HwVRGlassLite`；
 - 已安装过：沿用注册表 `HKLM\SOFTWARE\HwVRGlassLite\InstallPath` 记录的目录覆盖升级；
-- 安装后打开客户端 → 设备与驱动 → 切换到补丁模式 → 启动 VR，或直接进入桌面投屏。
+- 安装后打开客户端 → 设备与驱动 → 切换到补丁模式 → 启动 VR（SteamVR 或外置 OnlyLix的OpenXR），或直接进入桌面投屏。
 
 ## 说明
 
-- 本仓库源码**不包含**华为官方驱动二进制与安装包；安装包请从 Releases 下载，并确认你拥有对应设备。
+- 本仓库源码与安装包均**不包含**华为官方私有驱动二进制；首次运行前请确保本机已安装 Steam「HUAWEI VR Glass 6DoF Driver」或华为官方 PC 助手，并确认你拥有对应设备。
 - 驱动切换逻辑默认以注册表记录的安装目录为准，可通过 `--register` 重新登记。
 - CLI：`--status`、`--start-vr`、`--stop-vr`、`--to-patch`、`--to-factory`、`--to-desktop`、`--to-vr`、`--register`、`--unregister`、`--verify`、`--autostart [off]`、`--tray`。
 
 ## 更新日志
 
+- 1.6.4 **合规驱动架构**：安装包不再内置华为原厂私有驱动，首次安装或运行时自动检测本机 Steam「HUAWEI VR Glass 6DoF Driver」或华为官方助手并自动提取，补丁模式仅屏蔽官方组件而不卸载；**外置 OnlyLix的OpenXR 联动与防冲突**：首页统一「启动 VR 模式 ▾」支持启动时选择或固定 SteamVR / OnlyLix的OpenXR，启动自动切扩展模式、退出自动恢复 SteamVR OpenXR 运行时并切回桌面模式、兼容录屏截屏，并以非提权方式启动 SteamVR 避免 OpenXR 应用权限拒绝；**现代 UI 与清晰字体**：自定义圆角滑条/下拉框/暗色滚动条与灰度抗锯齿、切页缓存零闪烁优化，桌面模式超分上限提升至 3.0×；**直连模式 ⇄ 扩展模式一键互切与术语统一**，优化 SteamVR 非 N 卡兼容模式（方案 B 性能更优）；彻底优化 **3DoF SteamVR 休眠唤醒、IMU 追踪与防误重试**，新增一键诊断日志 ZIP 导出
 - 1.6.3 纯 3DoF 模式全面支持 SteamVR（无 6DoF 套件时自动伪装初始化并通过 `Hmd.dll` 90Hz 直喂头显 3DoF 姿态；CF20 蓝牙手柄自动模拟为 Vive 手柄并换装磨砂黑 3DoF 实模）；桌面模式 90Hz 多屏渲染降载（修复 RTX 3060 卡顿）并兼容 AMD/Intel 非 N 卡桌面模式与 VR 模式方案 A/B 切换；3DoF 触控板灵敏度翻倍、滑动零卡顿与点击防抖；首页直连模式精准识别 CV10 头显、实时显示 3DoF/6DoF 模式与手柄真实电量；修复首次截屏黑屏，录屏新增 WASAPI 内部音频 / 麦克风+内部音频录制
 - 1.6.2 修复不同电脑/头显下 VR 透视视角与现实不平齐的问题（驱动启动时动态读取当前头显 `vrglass-handler.xml` 出厂标定，切换补丁模式自动同步 `cam_patch.ini` 并对齐驱动缺省参数）；优化 VR 透视曝光与 GPU 高光滚降以消除画面过曝；统一相机外参坐标系并关闭像素镜像，彻底修复 SteamVR 手柄旁透视小窗口左右反转且不影响主屏 RoomView 清晰度与对齐
 - 1.6.1 修复 VR 模式下退出 SteamVR 后反复自动重启的问题；SteamVR 透视升级 2x 超采样（1280×960/眼 + CAS 锐化）并接入同步双目帧回调，彻底消除闪烁并同步桌面亮度与色调曲线；使用 RouteClock 到达时间戳精准对齐头姿以消除转头卡顿与果冻晃动；桌面模式独立保留 90Hz ATW 流畅重投影
@@ -68,16 +70,18 @@ cd desktop-mode; .\build.ps1   # 桌面模式 HwVRDesktop.exe
 
 A lightweight Windows client for Huawei VR Glass (CV10) supporting both **6DoF and 3DoF** headsets (auto-detects the 6DoF kit and seamlessly falls back to 3DoF when absent). It replaces the official PC assistant for day-to-day management and provides a standalone **desktop mode**, spatial interaction, stereo passthrough, haptic patching, driver switching, and controller pose tuning.
 
-### Highlights (v1.6.3)
+### Highlights (v1.6.4)
 
-- **Full 3DoF SteamVR & 6DoF Compatibility**: Automatically detects the 6DoF kit and seamlessly enables standalone 3DoF SteamVR mode when absent (90Hz `Hmd.dll` 3DoF head tracking + CF20 Bluetooth controller emulated as a Vive Wand with matte-black 3DoF 3D model, plus live battery telemetry & 3DoF/6DoF status).
-- **Performance, Non-NVIDIA GPU & Capture Upgrades**: Optimized 90Hz multi-screen Desktop Mode rendering (eliminating RTX 3060 stutter), added AMD/Intel GPU Desktop Mode and SteamVR Plan A/B compatibility, doubled 3DoF touchpad responsiveness with zero-stutter scrolling and click anti-jitter, fixed first-screenshot black frames, and added native WASAPI internal audio / mic + internal audio recording.
+- **Compliant Driver Architecture**: Neither the repository nor the installer bundles Huawei proprietary driver binaries; on first install/launch it automatically detects and extracts from the locally installed Steam "HUAWEI VR Glass 6DoF Driver" or official Huawei PC assistant. Patch mode masks official components without uninstalling them.
+- **External OnlyLix的OpenXR Integration & Conflict-Free Coexistence**: Seamless coexistence with external [OnlyLix的OpenXR (Huawei-Vrglass-Runtime)](https://github.com/OnlyLix/Huawei-Vrglass-Runtime/releases) — auto-switches the headset to Extended Mode on launch, auto-restores the SteamVR OpenXR ActiveRuntime and returns to Desktop Mode on exit, supports screenshot/recording capture, and launches SteamVR non-elevated to avoid OpenXR application permission denials.
+- **Modern UI, Clear Typography & 3.0× Desktop Supersampling**: Custom rounded sliders/comboboxes, dark scrollbars, grayscale anti-aliased fonts, cached flicker-free tab switching, up to 3.0× Desktop Mode supersampling, one-click Direct Mode ⇄ Extended Mode switching with unified terminology, and improved non-NVIDIA SteamVR compatibility (Plan B for better performance).
+- **3DoF SteamVR Wake, IMU Tracking & Full 6DoF/3DoF Support**: Fixed 3DoF SteamVR sleep/wake recovery, IMU multi-HID interface filtering, and spurious retry handling; 90Hz `Hmd.dll` 3DoF head tracking + CF20 Bluetooth controller emulated as a Vive Wand with matte-black 3DoF 3D model, plus live battery telemetry & 3DoF/6DoF status.
 - **Desktop Mode**: Projects Windows multi-monitor desktops directly into the headset without launching SteamVR — head-follow or world-locked placement, adjustable curvature / distance / size / opacity, SBS & Top-Bottom 3D display, 90Hz ATW stereo passthrough, stationary anti-jitter filtering, and quick nod-to-recenter.
 - **Spatial Interaction**: Supports **6DoF dual controllers** (3D models, grip-to-grab move/push-pull distance & scaling, full button remapping), **CF20 3DoF Bluetooth controller** (built-in Bluetooth pairing, 3D model & ray, smooth touchpad scrolling, full button remapping), and **head/hand interaction** (stabilized auto-hiding gaze reticle + optical bare-hand 21-joint skeleton & pinch), with automatic mode switching on controller button press.
-- **Passthrough & VR Mode**: Unified D3D11 GPU fisheye stereo-rectified passthrough pipeline with 2x supersampling (1280×960/eye + CAS sharpening), synchronized stereo frame capture (zero flash), per-device `vrglass-handler.xml` factory calibration loading, automatic `cam_patch.ini` sync, soft highlight roll-off to prevent overexposure, unified OpenVR camera extrinsics fixing mirrored SteamVR controller PIP preview, and RouteClock-aligned frame timestamps; clean SteamVR shutdown without auto-restart loops, one-click factory/patch driver switching, haptic modes (passthrough / translate / mute), controller pose tuning, native brightness control, VR view screenshot/recording, and coexistence with the official assistant.
+- **Passthrough & VR Mode**: Unified D3D11 GPU fisheye stereo-rectified passthrough pipeline with 2x supersampling (1280×960/eye + CAS sharpening), synchronized stereo frame capture (zero flash), per-device `vrglass-handler.xml` factory calibration loading, automatic `cam_patch.ini` sync, soft highlight roll-off to prevent overexposure, unified OpenVR camera extrinsics fixing mirrored SteamVR controller PIP preview, and RouteClock-aligned frame timestamps; clean SteamVR shutdown without auto-restart loops, one-click factory/patch driver switching, haptic modes (passthrough / translate / mute), controller pose tuning, native brightness control, VR view screenshot/recording with WASAPI audio, and coexistence with the official assistant.
 
 ### Build & Install
 
-Build with MinGW-w64: `.\build.ps1` for `HwVRGlassLite.exe` and `cd desktop-mode; .\build.ps1` for `HwVRDesktop.exe` (statically linked; optional optical hand tracking dynamically loads `models\onnxruntime.dll` at runtime). The repository source does not include Huawei proprietary driver binaries or the installer; download the full package from [Releases](https://github.com/fkun1754/HwVRGlassLite/releases) and only use it with hardware you own.
+Build with MinGW-w64: `.\build.ps1` for `HwVRGlassLite.exe` and `cd desktop-mode; .\build.ps1` for `HwVRDesktop.exe` (statically linked; optional optical hand tracking dynamically loads `models\onnxruntime.dll` at runtime). Neither the repository source nor the installer includes Huawei proprietary driver binaries; install Steam "HUAWEI VR Glass 6DoF Driver" or the official Huawei PC assistant first, download the installer from [Releases](https://github.com/fkun1754/HwVRGlassLite/releases), and only use it with hardware you own.
 
 Pure-AI-built project (DeepSeek V4.1 Flash + DSH).

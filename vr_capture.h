@@ -1,12 +1,14 @@
-// vr_capture.h —— SteamVR 模式下通过 OpenVR IVRCompositor::GetMirrorTextureD3D11
-// 采集眼镜第一视角（支持单视角左眼 / 双视角左右并排、16:9 / 1:1 裁剪、自定义目录、画质与 WASAPI 音频录制）
+// vr_capture.h —— SteamVR / OpenXR / 桌面模式 眼镜第一视角截屏与录屏
+// 支持单视角左眼 / 双视角左右并排、16:9 / 1:1 裁剪、自定义目录、画质与 WASAPI 音频录制
 #pragma once
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <wincodec.h>
 #include <stdint.h>
 #include <string>
 #include <vector>
 #include "audio_capture.h"
+#include "desk_rec_shm.h"
 
 struct VrCapCfg {
     std::wstring outDir;   // 空则默认 <ExeDir>\Captures
@@ -48,12 +50,19 @@ static std::wstring ResolveDir(const VrCapCfg& cfg) {
     return d;
 }
 
-static std::wstring MakeStampFile(const std::wstring& dir, const wchar_t* ext) {
+static std::wstring MakeStampFile(const std::wstring& dir, const wchar_t* ext, const wchar_t* prefix = L"HwVR") {
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t b[128];
-    swprintf(b, 128, L"HwVR_SteamVR_%04d%02d%02d_%02d%02d%02d.%ls",
-             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext);
+    swprintf(b, 128, L"%ls_%04d%02d%02d_%02d%02d%02d.%ls",
+             prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext);
     return dir + L"\\" + b;
+}
+
+static void CalcUnifiedEyeSize(int aspectMode, int quality, uint32_t* outW, uint32_t* outH) {
+    uint32_t h = (quality == 0) ? 720u : ((quality == 1) ? 1080u : 1440u);
+    uint32_t w = (aspectMode == 1) ? h : ((h * 16u / 9u) & ~1u);
+    *outW = w & ~1u;
+    *outH = h & ~1u;
 }
 
 static std::wstring FindFfmpeg() {
@@ -127,7 +136,7 @@ struct MirrorSession {
     uint32_t texW[2] = { 0, 0 }, texH[2] = { 0, 0 };
     bool isRgba[2] = { false, false };
 
-    bool Open(bool needRight, std::wstring& errMsg) {
+    bool Open(bool needRight, std::wstring& errMsg, bool allowOverlayFallback = true) {
         D3D_FEATURE_LEVEL fl;
         HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
                                        NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
@@ -146,7 +155,7 @@ struct MirrorSession {
 
         vr::EVRInitError e = vr::VRInitError_None;
         pInit(&e, vr::VRApplication_Background, NULL);
-        if (e != vr::VRInitError_None) {
+        if (e != vr::VRInitError_None && allowOverlayFallback) {
             e = vr::VRInitError_None;
             pInit(&e, vr::VRApplication_Overlay, NULL);
         }
@@ -367,10 +376,584 @@ static bool TakeScreenshot(const VrCapCfg& cfg, std::wstring& outPath, std::wstr
     return true;
 }
 
+// ================================================================
+// OpenXR 采集：优先 DXGI Desktop Duplication 采集 CV10 扩展屏，
+// 若被 Monado/Vulkan Direct Mode 独占则自动回退到 OpenXR 游戏/预览窗口或主显示器
+// ================================================================
+static bool IsApproxSbs2to1(uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return false;
+    double r = (double)w / (double)h;
+    return (r >= 1.85 && r <= 2.15);
+}
+
+static void ScaleCropBgra(const uint8_t* src, uint32_t srcW, uint32_t srcH,
+                          uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch,
+                          uint8_t* dst, uint32_t dstStrideBytes, uint32_t dstW, uint32_t dstH) {
+    if (!src || !dst || srcW == 0 || srcH == 0 || cw == 0 || ch == 0 || dstW == 0 || dstH == 0) return;
+    for (uint32_t y = 0; y < dstH; ++y) {
+        uint32_t sy = cy + (uint32_t)((uint64_t)y * ch / dstH);
+        if (sy >= srcH) sy = srcH - 1;
+        const uint32_t* srow = (const uint32_t*)(src + (size_t)sy * srcW * 4);
+        uint32_t* drow = (uint32_t*)(dst + (size_t)y * dstStrideBytes);
+        for (uint32_t x = 0; x < dstW; ++x) {
+            uint32_t sx = cx + (uint32_t)((uint64_t)x * cw / dstW);
+            if (sx >= srcW) sx = srcW - 1;
+            drow[x] = srow[sx] | 0xFF000000u;
+        }
+    }
+}
+
+static void FormatOpenXrRecFrame(const std::vector<uint8_t>& src, uint32_t srcW, uint32_t srcH,
+                                 int viewMode, int aspectMode,
+                                 uint32_t eyeW, uint32_t eyeH, uint32_t recW, uint32_t recH,
+                                 std::vector<uint8_t>& out) {
+    out.assign((size_t)recW * recH * 4, 0);
+    for (size_t i = 3; i < out.size(); i += 4) out[i] = 0xFF;
+    if (src.size() < (size_t)srcW * srcH * 4 || srcW == 0 || srcH == 0) return;
+
+    const bool sbs = IsApproxSbs2to1(srcW, srcH);
+    const uint32_t stride = recW * 4;
+    if (sbs) {
+        uint32_t halfW = srcW / 2;
+        if (halfW < 2) halfW = srcW;
+        uint32_t cx = 0, cy = 0, cw = halfW, ch = srcH;
+        CalcCropRect(halfW, srcH, aspectMode, &cx, &cy, &cw, &ch);
+        if (viewMode == 0) {
+            ScaleCropBgra(src.data(), srcW, srcH, cx, cy, cw, ch, out.data(), stride, recW, recH);
+        } else {
+            // 双视角 SBS：左右眼分别映射至左半与右半，保持无拉伸的完整左右并排画面
+            ScaleCropBgra(src.data(), srcW, srcH, cx, cy, cw, ch, out.data(), stride, eyeW, eyeH);
+            ScaleCropBgra(src.data(), srcW, srcH, halfW + cx, cy, cw, ch,
+                          out.data() + (size_t)eyeW * 4, stride, eyeW, eyeH);
+        }
+    } else {
+        if (viewMode == 0) {
+            uint32_t cx = 0, cy = 0, cw = srcW, ch = srcH;
+            CalcCropRect(srcW, srcH, aspectMode, &cx, &cy, &cw, &ch);
+            ScaleCropBgra(src.data(), srcW, srcH, cx, cy, cw, ch, out.data(), stride, recW, recH);
+        } else {
+            // 非 2:1 预览窗口/主屏在双视角录屏时等比居中适配，避免 2 倍横向拉伸
+            uint32_t fitW = recW, fitH = recH;
+            if ((uint64_t)srcW * recH > (uint64_t)recW * srcH) {
+                fitW = recW;
+                fitH = (uint32_t)((uint64_t)recW * srcH / srcW);
+            } else {
+                fitH = recH;
+                fitW = (uint32_t)((uint64_t)recH * srcW / srcH);
+            }
+            if (fitW < 2) fitW = 2;
+            if (fitH < 2) fitH = 2;
+            uint32_t ox = (recW - fitW) / 2;
+            uint32_t oy = (recH - fitH) / 2;
+            uint8_t* dst = out.data() + (size_t)oy * stride + (size_t)ox * 4;
+            ScaleCropBgra(src.data(), srcW, srcH, 0, 0, srcW, srcH, dst, stride, fitW, fitH);
+        }
+    }
+}
+
+struct OpenXrWndPick {
+    DWORD selfPid = 0;
+    HWND  best = NULL;
+    int   bestScore = -1;
+};
+
+static bool IsOpenXrCandidateWindow(HWND hwnd, DWORD selfPid, int& outScore) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == selfPid) return false;
+
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w < 320 || h < 200) return false;
+
+    wchar_t cls[128] = {0};
+    GetClassNameW(hwnd, cls, 128);
+    if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(cls, L"ApplicationFrameWindow") == 0) {
+        return false;
+    }
+
+    wchar_t title[256] = {0};
+    GetWindowTextW(hwnd, title, 256);
+    if (!title[0]) return false;
+
+    // 排除本机 OpenXR 控制面板自身，优先游戏/渲染预览窗口
+    std::wstring lowTitle;
+    for (wchar_t c : std::wstring(title)) lowTitle += (wchar_t)towlower(c);
+    if (lowTitle.find(L"hwvrglasslite") != std::wstring::npos) return false;
+
+    int score = (w * h) / 10000;
+    if (hwnd == GetForegroundWindow()) score += 500;
+    if (lowTitle.find(L"openxr") != std::wstring::npos ||
+        lowTitle.find(L"vr") != std::wstring::npos ||
+        lowTitle.find(L"mirror") != std::wstring::npos ||
+        lowTitle.find(L"preview") != std::wstring::npos ||
+        lowTitle.find(L"unity") != std::wstring::npos ||
+        lowTitle.find(L"unreal") != std::wstring::npos) {
+        score += 300;
+    }
+    // 排除桌面资源管理器窗口作为预览窗口候选
+    if (_wcsicmp(cls, L"CabinetWClass") == 0) score -= 400;
+    outScore = score;
+    return (score > 0);
+}
+
+static BOOL CALLBACK EnumOpenXrWndProc(HWND hwnd, LPARAM lp) {
+    OpenXrWndPick* p = (OpenXrWndPick*)lp;
+    int score = 0;
+    if (IsOpenXrCandidateWindow(hwnd, p->selfPid, score)) {
+        if (score > p->bestScore) {
+            p->bestScore = score;
+            p->best = hwnd;
+        }
+    }
+    return TRUE;
+}
+
+static HWND FindOpenXrPreviewWindow() {
+    DWORD selfPid = GetCurrentProcessId();
+    HWND fg = GetForegroundWindow();
+    int fgScore = 0;
+    if (IsOpenXrCandidateWindow(fg, selfPid, fgScore) && fgScore >= 500) {
+        return fg;
+    }
+    OpenXrWndPick pick{};
+    pick.selfPid = selfPid;
+    EnumWindows(EnumOpenXrWndProc, (LPARAM)&pick);
+    return pick.best;
+}
+
+static bool CaptureWindowGdiBgra(HWND hwnd, std::vector<uint8_t>& out, uint32_t& outW, uint32_t& outH) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    RECT rc{};
+    if (!GetWindowRect(hwnd, &rc)) return false;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w < 64 || h < 64) return false;
+
+    HDC hdcScreen = GetDC(NULL);
+    if (!hdcScreen) return false;
+    HDC memDC = CreateCompatibleDC(hdcScreen);
+    if (!memDC) { ReleaseDC(NULL, hdcScreen); return false; }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HBITMAP hbm = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!hbm || !bits) {
+        if (hbm) DeleteObject(hbm);
+        DeleteDC(memDC);
+        ReleaseDC(NULL, hdcScreen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(memDC, hbm);
+
+    // PW_RENDERFULLCONTENT = 0x00000002，支持捕获 D3D/Vulkan/DXGI 合成窗口
+    BOOL ok = PrintWindow(hwnd, memDC, 0x00000002u);
+    if (!ok) {
+        ok = BitBlt(memDC, 0, 0, w, h, hdcScreen, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
+    }
+
+    bool valid = false;
+    if (ok) {
+        outW = (uint32_t)w;
+        outH = (uint32_t)h;
+        size_t bytes = (size_t)outW * outH * 4;
+        out.resize(bytes);
+        memcpy(out.data(), bits, bytes);
+        for (size_t i = 3; i < bytes; i += 4) out[i] = 0xFF;
+        valid = true;
+    }
+
+    SelectObject(memDC, old);
+    DeleteObject(hbm);
+    DeleteDC(memDC);
+    ReleaseDC(NULL, hdcScreen);
+    return valid;
+}
+
+static bool CapturePrimaryGdiBgra(std::vector<uint8_t>& out, uint32_t& outW, uint32_t& outH) {
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w < 64 || h < 64) return false;
+    HDC hdcScreen = GetDC(NULL);
+    if (!hdcScreen) return false;
+    HDC memDC = CreateCompatibleDC(hdcScreen);
+    if (!memDC) { ReleaseDC(NULL, hdcScreen); return false; }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HBITMAP hbm = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!hbm || !bits) {
+        if (hbm) DeleteObject(hbm);
+        DeleteDC(memDC);
+        ReleaseDC(NULL, hdcScreen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(memDC, hbm);
+    BOOL ok = BitBlt(memDC, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY | CAPTUREBLT);
+    bool valid = false;
+    if (ok) {
+        outW = (uint32_t)w;
+        outH = (uint32_t)h;
+        size_t bytes = (size_t)outW * outH * 4;
+        out.resize(bytes);
+        memcpy(out.data(), bits, bytes);
+        for (size_t i = 3; i < bytes; i += 4) out[i] = 0xFF;
+        valid = true;
+    }
+    SelectObject(memDC, old);
+    DeleteObject(hbm);
+    DeleteDC(memDC);
+    ReleaseDC(NULL, hdcScreen);
+    return valid;
+}
+
+struct OpenXrCapSession {
+    enum Mode {
+        MODE_NONE = 0,
+        MODE_DXGI_GLASSES = 1,
+        MODE_WINDOW = 2,
+        MODE_DXGI_PRIMARY = 3,
+        MODE_GDI_PRIMARY = 4
+    };
+
+    Mode mode = MODE_NONE;
+    std::wstring sourceDesc;
+    HMODULE hDxgi = NULL;
+    ID3D11Device* dev = NULL;
+    ID3D11DeviceContext* ctx = NULL;
+    IDXGIOutputDuplication* dupl = NULL;
+    ID3D11Texture2D* stg = NULL;
+    uint32_t stgW = 0, stgH = 0;
+    DXGI_FORMAT stgFmt = DXGI_FORMAT_UNKNOWN;
+    HWND targetWnd = NULL;
+
+    bool IsOpen() const { return mode != MODE_NONE; }
+
+    bool OpenDxgiOutput(const std::wstring& matchDevName, bool wantPrimary) {
+        typedef HRESULT (WINAPI* PFN_CREATE_FACTORY1)(REFIID, void**);
+        hDxgi = LoadLibraryW(L"dxgi.dll");
+        if (!hDxgi) return false;
+        PFN_CREATE_FACTORY1 pCreate = (PFN_CREATE_FACTORY1)GetProcAddress(hDxgi, "CreateDXGIFactory1");
+        if (!pCreate) { FreeLibrary(hDxgi); hDxgi = NULL; return false; }
+
+        IDXGIFactory1* fac = NULL;
+        if (FAILED(pCreate(__uuidof(IDXGIFactory1), (void**)&fac)) || !fac) {
+            FreeLibrary(hDxgi); hDxgi = NULL; return false;
+        }
+
+        bool ok = false;
+        for (UINT ai = 0; !ok; ++ai) {
+            IDXGIAdapter1* ad = NULL;
+            if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            if (!ad) continue;
+
+            for (UINT oi = 0; !ok; ++oi) {
+                IDXGIOutput* out = NULL;
+                if (ad->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+                if (!out) continue;
+
+                DXGI_OUTPUT_DESC desc{};
+                if (SUCCEEDED(out->GetDesc(&desc)) && desc.AttachedToDesktop) {
+                    bool match = false;
+                    if (!matchDevName.empty()) {
+                        match = (_wcsicmp(desc.DeviceName, matchDevName.c_str()) == 0);
+                    } else if (wantPrimary) {
+                        match = (desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0);
+                    }
+                    if (match) {
+                        IDXGIOutput1* out1 = NULL;
+                        if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&out1)) && out1) {
+                            D3D_FEATURE_LEVEL fl;
+                            ID3D11Device* d = NULL;
+                            ID3D11DeviceContext* c = NULL;
+                            HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                                                           NULL, 0, D3D11_SDK_VERSION, &d, &fl, &c);
+                            if (SUCCEEDED(hr) && d && c) {
+                                IDXGIOutputDuplication* dp = NULL;
+                                if (SUCCEEDED(out1->DuplicateOutput(d, &dp)) && dp) {
+                                    dev = d; ctx = c; dupl = dp;
+                                    ok = true;
+                                } else {
+                                    c->Release();
+                                    d->Release();
+                                }
+                            }
+                            out1->Release();
+                        }
+                    }
+                }
+                out->Release();
+            }
+            ad->Release();
+        }
+        fac->Release();
+        if (!ok) {
+            FreeLibrary(hDxgi);
+            hDxgi = NULL;
+        }
+        return ok;
+    }
+
+    bool Open(std::wstring& errMsg) {
+        Close();
+        // 1) 优先通过 DXGI Desktop Duplication 采集 CV10 扩展屏
+        std::wstring glassesDev;
+        int gw = 0, gh = 0;
+        if (HvFindGlassesDisplay(&glassesDev, &gw, &gh) && !glassesDev.empty()) {
+            if (OpenDxgiOutput(glassesDev, false)) {
+                mode = MODE_DXGI_GLASSES;
+                sourceDesc = L"CV10 扩展屏";
+                return true;
+            }
+        }
+        // 2) 若眼镜被 Direct Mode 独占无法 DXGI 捕获，回退到 OpenXR 游戏/预览窗口
+        HWND wnd = FindOpenXrPreviewWindow();
+        if (wnd) {
+            targetWnd = wnd;
+            mode = MODE_WINDOW;
+            sourceDesc = L"OnlyLix的OpenXR 预览窗口";
+            return true;
+        }
+        // 3) 回退到主显示器 DXGI Desktop Duplication
+        if (OpenDxgiOutput(L"", true)) {
+            mode = MODE_DXGI_PRIMARY;
+            sourceDesc = L"主显示器";
+            return true;
+        }
+        // 4) 最终兜底：主显示器 GDI 抓取
+        mode = MODE_GDI_PRIMARY;
+        sourceDesc = L"主显示器";
+        errMsg.clear();
+        return true;
+    }
+
+    bool AcquireFrame(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH,
+                      bool& needReopen, UINT timeoutMs = 40) {
+        needReopen = false;
+        if (mode == MODE_DXGI_GLASSES || mode == MODE_DXGI_PRIMARY) {
+            if (!dupl || !dev || !ctx) { needReopen = true; return false; }
+            DXGI_OUTDUPL_FRAME_INFO fi{};
+            IDXGIResource* res = NULL;
+            HRESULT hr = dupl->AcquireNextFrame(timeoutMs, &fi, &res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+            if (FAILED(hr) || !res) {
+                needReopen = true;
+                return false;
+            }
+            ID3D11Texture2D* tex = NULL;
+            bool ok = false;
+            if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) && tex) {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                if (!stg || stgW != td.Width || stgH != td.Height || stgFmt != td.Format) {
+                    if (stg) { stg->Release(); stg = NULL; }
+                    D3D11_TEXTURE2D_DESC sd{};
+                    sd.Width = td.Width;
+                    sd.Height = td.Height;
+                    sd.MipLevels = 1;
+                    sd.ArraySize = 1;
+                    sd.Format = td.Format;
+                    sd.SampleDesc.Count = 1;
+                    sd.Usage = D3D11_USAGE_STAGING;
+                    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    if (SUCCEEDED(dev->CreateTexture2D(&sd, NULL, &stg)) && stg) {
+                        stgW = td.Width; stgH = td.Height; stgFmt = td.Format;
+                    }
+                }
+                if (stg) {
+                    ctx->CopyResource(stg, tex);
+                    ctx->Flush();
+                    D3D11_MAPPED_SUBRESOURCE map{};
+                    if (SUCCEEDED(ctx->Map(stg, 0, D3D11_MAP_READ, 0, &map))) {
+                        outW = stgW;
+                        outH = stgH;
+                        outBgra.resize((size_t)outW * outH * 4);
+                        const bool isRgba = (stgFmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                             stgFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                                             stgFmt == DXGI_FORMAT_R8G8B8A8_TYPELESS);
+                        const uint8_t* base = (const uint8_t*)map.pData;
+                        for (uint32_t y = 0; y < outH; ++y) {
+                            const uint32_t* srow = (const uint32_t*)(base + (size_t)y * map.RowPitch);
+                            uint32_t* drow = (uint32_t*)(outBgra.data() + (size_t)y * outW * 4);
+                            if (isRgba) {
+                                for (uint32_t x = 0; x < outW; ++x) {
+                                    uint32_t px = srow[x];
+                                    drow[x] = (px & 0xFF00FF00u) | ((px & 0x00FF0000u) >> 16) |
+                                              ((px & 0x000000FFu) << 16) | 0xFF000000u;
+                                }
+                            } else {
+                                for (uint32_t x = 0; x < outW; ++x) {
+                                    drow[x] = srow[x] | 0xFF000000u;
+                                }
+                            }
+                        }
+                        ctx->Unmap(stg, 0);
+                        ok = true;
+                    }
+                }
+                tex->Release();
+            }
+            res->Release();
+            dupl->ReleaseFrame();
+            return ok;
+        }
+        if (mode == MODE_WINDOW) {
+            if (!targetWnd || !IsWindow(targetWnd) || !IsWindowVisible(targetWnd) || IsIconic(targetWnd)) {
+                targetWnd = FindOpenXrPreviewWindow();
+                if (!targetWnd) { needReopen = true; return false; }
+            }
+            if (!CaptureWindowGdiBgra(targetWnd, outBgra, outW, outH)) {
+                needReopen = true;
+                return false;
+            }
+            return true;
+        }
+        if (mode == MODE_GDI_PRIMARY) {
+            return CapturePrimaryGdiBgra(outBgra, outW, outH);
+        }
+        return false;
+    }
+
+    void Close() {
+        if (stg)  { stg->Release();  stg = NULL; }
+        if (dupl) { dupl->Release(); dupl = NULL; }
+        if (ctx)  { ctx->Release();  ctx = NULL; }
+        if (dev)  { dev->Release();  dev = NULL; }
+        if (hDxgi) { FreeLibrary(hDxgi); hDxgi = NULL; }
+        stgW = 0; stgH = 0; stgFmt = DXGI_FORMAT_UNKNOWN;
+        targetWnd = NULL;
+        mode = MODE_NONE;
+        sourceDesc.clear();
+    }
+};
+
+static bool TakeOpenXrScreenshot(const VrCapCfg& cfg, std::wstring& outPath, std::wstring& errMsg,
+                                 std::wstring* outSrcDesc = nullptr) {
+    EnsureCs();
+    OpenXrCapSession cap;
+    if (!cap.Open(errMsg)) return false;
+
+    std::vector<uint8_t> raw;
+    uint32_t srcW = 0, srcH = 0;
+    bool got = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        bool needReopen = false;
+        if (cap.AcquireFrame(raw, srcW, srcH, needReopen, 60)) {
+            got = true;
+            if (HasVisiblePixels(raw, srcW, srcH)) break;
+        }
+        if (needReopen) {
+            cap.Close();
+            break;
+        }
+        Sleep(25);
+    }
+
+    // 若预览窗口捕获失败或全黑，兜底抓取主显示器
+    if ((!got || !HasVisiblePixels(raw, srcW, srcH)) && cap.mode == OpenXrCapSession::MODE_WINDOW) {
+        cap.Close();
+        if (CapturePrimaryGdiBgra(raw, srcW, srcH)) {
+            got = true;
+            cap.sourceDesc = L"主显示器";
+        }
+    }
+
+    std::wstring srcDesc = cap.sourceDesc;
+    cap.Close();
+    if (!got || srcW == 0 || srcH == 0) {
+        errMsg = L"获取 OnlyLix的OpenXR 画面失败（未采集到有效帧）";
+        return false;
+    }
+
+    std::vector<uint8_t> finalBuf;
+    uint32_t outW = 0, outH = 0;
+    const bool sbs = IsApproxSbs2to1(srcW, srcH);
+    if (sbs && cfg.viewMode == 0) {
+        uint32_t halfW = srcW / 2;
+        uint32_t cx = 0, cy = 0, cw = halfW, ch = srcH;
+        CalcCropRect(halfW, srcH, cfg.aspectMode, &cx, &cy, &cw, &ch);
+        CalcTargetEyeSize(halfW, srcH, cfg.aspectMode, cfg.quality, false, &outW, &outH);
+        finalBuf.resize((size_t)outW * outH * 4);
+        ScaleCropBgra(raw.data(), srcW, srcH, cx, cy, cw, ch, finalBuf.data(), outW * 4, outW, outH);
+    } else if (sbs && cfg.viewMode == 1) {
+        // 双视角保留完整左右并排画面
+        uint32_t maxH = (cfg.quality == 0) ? 720u : ((cfg.quality == 1) ? 1080u : srcH);
+        if (srcH > maxH) {
+            outH = maxH & ~1u;
+            outW = (uint32_t)((uint64_t)srcW * outH / srcH) & ~1u;
+        } else {
+            outW = srcW & ~1u;
+            outH = srcH & ~1u;
+        }
+        if (outW < 64) outW = 64;
+        if (outH < 64) outH = 64;
+        finalBuf.resize((size_t)outW * outH * 4);
+        ScaleCropBgra(raw.data(), srcW, srcH, 0, 0, srcW, srcH, finalBuf.data(), outW * 4, outW, outH);
+    } else {
+        uint32_t cx = 0, cy = 0, cw = srcW, ch = srcH;
+        CalcCropRect(srcW, srcH, cfg.aspectMode, &cx, &cy, &cw, &ch);
+        CalcTargetEyeSize(srcW, srcH, cfg.aspectMode, cfg.quality, false, &outW, &outH);
+        finalBuf.resize((size_t)outW * outH * 4);
+        ScaleCropBgra(raw.data(), srcW, srcH, cx, cy, cw, ch, finalBuf.data(), outW * 4, outW, outH);
+    }
+
+    std::wstring dir = ResolveDir(cfg);
+    outPath = MakeStampFile(dir, L"png");
+    if (!SaveBgraPng(finalBuf, outW, outH, outPath)) {
+        errMsg = L"保存 PNG 文件失败";
+        return false;
+    }
+    if (outSrcDesc) *outSrcDesc = srcDesc;
+    EnterCriticalSection(&g_cs);
+    g_lastFile = outPath;
+    LeaveCriticalSection(&g_cs);
+    return true;
+}
+
 struct RecThreadParam {
     VrCapCfg cfg;
     HWND notifyWnd;
 };
+
+static bool ReadDeskShmFrame(DeskRecShm* shm, uint32_t expectW, uint32_t expectH, std::vector<uint8_t>& out) {
+    if (!shm) return false;
+    ULONGLONG now = GetTickCount64();
+    uint64_t ts = shm->tickMs;
+    if (ts == 0 || now < ts || (now - ts) > 500ULL) return false;
+    if (shm->frameW != expectW || shm->frameH != expectH) return false;
+    size_t bytes = (size_t)expectW * (size_t)expectH * 4;
+    if (bytes > kDeskRecMaxBytes) return false;
+    if (out.size() != bytes) out.resize(bytes);
+    for (int retry = 0; retry < 3; retry++) {
+        LONG s1 = InterlockedCompareExchange(&shm->seq, 0, 0);
+        if (s1 & 1) { Sleep(0); continue; }
+        memcpy(out.data(), shm->bgra, bytes);
+        LONG s2 = InterlockedCompareExchange(&shm->seq, 0, 0);
+        if (s1 == s2) return true;
+    }
+    return false;
+}
 
 static DWORD WINAPI RecThreadProc(LPVOID lp) {
     RecThreadParam* param = (RecThreadParam*)lp;
@@ -378,7 +961,6 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     delete param;
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    std::wstring err;
     std::wstring ff = FindFfmpeg();
     if (ff.empty()) {
         EnterCriticalSection(&g_cs); g_lastErr = L"未找到 ffmpeg.exe，无法录屏"; LeaveCriticalSection(&g_cs);
@@ -387,30 +969,40 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
         return 0;
     }
 
-    MirrorSession s;
     bool dual = (cfg.viewMode == 1);
-    if (!s.Open(dual, err)) {
-        EnterCriticalSection(&g_cs); g_lastErr = err; LeaveCriticalSection(&g_cs);
-        InterlockedExchange(&g_recording, 0);
-        CoUninitialize();
-        return 0;
-    }
-
     uint32_t eyeW = 0, eyeH = 0;
-    CalcTargetEyeSize(s.texW[0], s.texH[0], cfg.aspectMode, cfg.quality, true, &eyeW, &eyeH);
+    CalcUnifiedEyeSize(cfg.aspectMode, cfg.quality, &eyeW, &eyeH);
     uint32_t recW = dual ? (eyeW * 2) : eyeW;
     uint32_t recH = eyeH;
     int fps = (cfg.quality >= 2) ? 60 : 30;
     int crf = (cfg.quality == 0) ? 25 : ((cfg.quality == 1) ? 20 : 16);
 
+    // 建立跨模式共享内存帧桥：桌面模式运行时自动将裁剪好的 BGRA 帧写入，切换到 SteamVR 时无缝接管镜像纹理
+    HANDLE shmMap = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                       0, (DWORD)DeskRecShmTotalSize(), kDeskRecShmName);
+    DeskRecShm* shm = shmMap ? (DeskRecShm*)MapViewOfFile(shmMap, FILE_MAP_ALL_ACCESS, 0, 0, DeskRecShmTotalSize()) : NULL;
+    if (shm) {
+        shm->eyeW       = eyeW;
+        shm->eyeH       = eyeH;
+        shm->viewMode   = dual ? 1u : 0u;
+        shm->aspectMode = (uint32_t)cfg.aspectMode;
+        shm->fps        = (uint32_t)fps;
+        shm->frameW     = 0;
+        shm->frameH     = 0;
+        shm->tickMs     = 0;
+        shm->seq        = 0;
+        InterlockedExchange(&shm->active, 1);
+    }
+
     std::wstring dir = ResolveDir(cfg);
-    std::wstring outMp4 = MakeStampFile(dir, L"mp4");
+    std::wstring outMp4 = MakeStampFile(dir, L"mp4", L"HwVR");
 
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
     HANDLE hRead = NULL, hWrite = NULL;
     if (!CreatePipe(&hRead, &hWrite, &sa, 8 * 1024 * 1024)) {
         EnterCriticalSection(&g_cs); g_lastErr = L"创建录屏管道失败"; LeaveCriticalSection(&g_cs);
-        s.Close();
+        if (shm) { InterlockedExchange(&shm->active, 0); UnmapViewOfFile(shm); }
+        if (shmMap) CloseHandle(shmMap);
         InterlockedExchange(&g_recording, 0);
         CoUninitialize();
         return 0;
@@ -448,7 +1040,8 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
         CloseHandle(hWrite);
         audioRec.Stop();
         EnterCriticalSection(&g_cs); g_lastErr = L"启动 ffmpeg 录屏失败"; LeaveCriticalSection(&g_cs);
-        s.Close();
+        if (shm) { InterlockedExchange(&shm->active, 0); UnmapViewOfFile(shm); }
+        if (shmMap) CloseHandle(shmMap);
         InterlockedExchange(&g_recording, 0);
         CoUninitialize();
         return 0;
@@ -460,13 +1053,13 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     g_lastErr.clear();
     LeaveCriticalSection(&g_cs);
 
-    // 等待镜像纹理首帧渲染完成，避免开头出现黑帧
-    std::vector<uint8_t> left, right, frame;
-    Sleep(40);
-    for (int w = 0; w < 12 && !InterlockedCompareExchange(&g_stopReq, 0, 0); w++) {
-        if (s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left) && HasVisiblePixels(left, eyeW, eyeH)) break;
-        Sleep(25);
-    }
+    MirrorSession s;
+    OpenXrCapSession oxr;
+    ULONGLONG lastVrTryMs = 0;
+    ULONGLONG lastOxrTryMs = 0;
+    std::vector<uint8_t> left, right, oxrRaw, frame, lastGood((size_t)recW * (size_t)recH * 4, 0);
+    // 填充深灰过渡底色，避免刚起录时出现纯黑无效 Alpha
+    for (size_t i = 3; i < lastGood.size(); i += 4) lastGood[i] = 0xFF;
 
     LARGE_INTEGER freq, tNext;
     QueryPerformanceFrequency(&freq);
@@ -474,25 +1067,78 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     LONGLONG step = freq.QuadPart / fps;
 
     while (!InterlockedCompareExchange(&g_stopReq, 0, 0)) {
-        bool got = s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left);
-        if (got && dual) {
-            got = s.ReadEyeBgra(1, cfg.aspectMode, eyeW, eyeH, right);
-            if (got) frame = StitchSbs(left, right, eyeW, eyeH);
-        } else if (got) {
-            frame.swap(left);
+        bool got = false;
+        ULONGLONG nowMs = GetTickCount64();
+
+        // 优先 1：桌面模式共享内存实时帧
+        if (ReadDeskShmFrame(shm, recW, recH, frame)) {
+            got = true;
+            if (s.vrInited) s.Close();
+            if (oxr.IsOpen()) oxr.Close();
         }
-        if (got && !frame.empty()) {
-            const uint8_t* p = frame.data();
-            size_t rem = frame.size();
-            bool writeOk = true;
-            while (rem > 0) {
-                DWORD wr = 0;
-                DWORD chunk = (rem > 1048576) ? 1048576 : (DWORD)rem;
-                if (!WriteFile(hWrite, p, chunk, &wr, NULL) || wr == 0) { writeOk = false; break; }
-                p += wr; rem -= wr;
+        // 优先 2：SteamVR OpenVR 镜像纹理（仅在 SteamVR 运行时连接，绝不反拉起已退出的 SteamVR）
+        else if (SteamVrRunning()) {
+            if (oxr.IsOpen()) oxr.Close();
+            if (!s.vrInited && (nowMs - lastVrTryMs >= 1000ULL)) {
+                lastVrTryMs = nowMs;
+                std::wstring tmpErr;
+                s.Open(dual, tmpErr, false);
             }
-            if (!writeOk) break;
+            if (s.vrInited) {
+                bool okEye = s.ReadEyeBgra(0, cfg.aspectMode, eyeW, eyeH, left);
+                if (okEye && dual) {
+                    okEye = s.ReadEyeBgra(1, cfg.aspectMode, eyeW, eyeH, right);
+                    if (okEye) frame = StitchSbs(left, right, eyeW, eyeH);
+                } else if (okEye) {
+                    frame.swap(left);
+                }
+                if (okEye && frame.size() == lastGood.size()) {
+                    got = true;
+                } else {
+                    s.Close();
+                }
+            }
         }
+        // 优先 3：OpenXR 模式（DXGI Desktop Duplication 采集 CV10 扩展屏，回退至预览窗口/主屏）
+        else if (OpenXrIsRunning()) {
+            if (s.vrInited) s.Close();
+            if (!oxr.IsOpen() && (nowMs - lastOxrTryMs >= 1000ULL)) {
+                lastOxrTryMs = nowMs;
+                std::wstring tmpErr;
+                oxr.Open(tmpErr);
+            }
+            if (oxr.IsOpen()) {
+                uint32_t oxrW = 0, oxrH = 0;
+                bool needReopen = false;
+                if (oxr.AcquireFrame(oxrRaw, oxrW, oxrH, needReopen, 16) && oxrW > 0 && oxrH > 0) {
+                    FormatOpenXrRecFrame(oxrRaw, oxrW, oxrH, cfg.viewMode, cfg.aspectMode,
+                                         eyeW, eyeH, recW, recH, frame);
+                    if (frame.size() == lastGood.size()) got = true;
+                } else if (needReopen) {
+                    oxr.Close();
+                }
+            }
+        } else {
+            // 切换间隙或待机：及时释放 SteamVR / OpenXR 句柄，保持上一帧输出不中断 MP4 与音轨
+            if (s.vrInited) s.Close();
+            if (oxr.IsOpen()) oxr.Close();
+        }
+
+        if (got && frame.size() == lastGood.size()) {
+            lastGood.swap(frame);
+        }
+
+        const uint8_t* p = lastGood.data();
+        size_t rem = lastGood.size();
+        bool writeOk = true;
+        while (rem > 0) {
+            DWORD wr = 0;
+            DWORD chunk = (rem > 1048576) ? 1048576 : (DWORD)rem;
+            if (!WriteFile(hWrite, p, chunk, &wr, NULL) || wr == 0) { writeOk = false; break; }
+            p += wr; rem -= wr;
+        }
+        if (!writeOk) break;
+
         tNext.QuadPart += step;
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         double waitMs = (double)(tNext.QuadPart - now.QuadPart) * 1000.0 / (double)freq.QuadPart;
@@ -500,11 +1146,14 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
         else if (waitMs < -200.0) tNext = now;
     }
 
+    if (shm) { InterlockedExchange(&shm->active, 0); UnmapViewOfFile(shm); }
+    if (shmMap) CloseHandle(shmMap);
     CloseHandle(hWrite);
     audioRec.Stop();
     WaitForSingleObject(pi.hProcess, 5000);
     CloseHandle(pi.hProcess);
     s.Close();
+    oxr.Close();
     InterlockedExchange(&g_recording, 0);
     CoUninitialize();
     return 0;

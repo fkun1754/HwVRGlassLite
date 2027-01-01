@@ -7,7 +7,7 @@ if (-not $windres -or -not (Test-Path $windres)) { throw "找不到 windres 工�
 
 & $windres app.rc -O coff -o app_res.o
 & $gpp -O2 -static -municode -mwindows -o HwVRGlassLite.exe main.cpp app_res.o `
-    -I. -lsetupapi -lshell32 -lole32 -lcomctl32 -ladvapi32 -ld3d11 -lwindowscodecs -luuid `
+    -I. -lsetupapi -lshell32 -lole32 -lcomctl32 -lcomdlg32 -ladvapi32 -ld3d11 -lwindowscodecs -luuid -luxtheme -lwinhttp `
     -static-libgcc -static-libstdc++
 if ($LASTEXITCODE -ne 0) { throw "编译失败 exit=$LASTEXITCODE" }
 Write-Host ("编译完成: HwVRGlassLite.exe  " + (Get-Item HwVRGlassLite.exe).Length + " 字节")

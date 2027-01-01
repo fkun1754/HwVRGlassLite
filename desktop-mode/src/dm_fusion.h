@@ -48,9 +48,18 @@ struct DmFusion {
 
     static float Rad(float d) { return d * 3.14159265f / 180.0f; }
 
+    static float ClampBias(float b) {
+        const float lim = Rad(3.0f);
+        return (b > lim) ? lim : ((b < -lim) ? -lim : b);
+    }
+
     void Update(const float acc[3], const float g[3], const float /*mag*/[3], float dt) {
         if (!inited) Init();
         if (dt <= 0.0f || dt > 0.5f) return;
+        if (!isfinite(acc[0]) || !isfinite(acc[1]) || !isfinite(acc[2]) ||
+            !isfinite(g[0])   || !isfinite(g[1])   || !isfinite(g[2])) return;
+        float gRawMag = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        if (gRawMag > 25.0f) return; // 丢弃损坏的 HID 尖峰包（>1430°/s）
 
         // Hmd.dll 原始加速度静止时指向 +Y（比力方向 = 世界向上），切勿取反，否则 q 倒置且运动时与陀螺仪反向打架导致画面越转越斜
         float aUp[3] = { acc[0], acc[1], acc[2] };
@@ -78,17 +87,16 @@ struct DmFusion {
             return;
         }
 
-        // 启动前 45 帧（~0.5 秒）快速采集静止陀螺零偏均值，消除开机恒定零偏导致的缓慢单向漂移
+        // 启动前 45 帧（~0.5 秒）快速采集静止陀螺零偏均值，严格限制在真正静止时才采集，避免把缓慢转头误学成零偏导致持续自转
         if (frames <= 45) {
-            float gRawMag = sqrtf(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
-            if (gRawMag < Rad(5.0f)) {
+            if (gRawMag < Rad(2.0f) && fabsf(na - 9.81f) < 0.45f) {
                 bootBiasSum[0] += g[0];
                 bootBiasSum[1] += g[1];
                 bootBiasSum[2] += g[2];
                 bootBiasCnt++;
-                bx = bootBiasSum[0] / (float)bootBiasCnt;
-                by = bootBiasSum[1] / (float)bootBiasCnt;
-                bz = bootBiasSum[2] / (float)bootBiasCnt;
+                bx = ClampBias(bootBiasSum[0] / (float)bootBiasCnt);
+                by = ClampBias(bootBiasSum[1] / (float)bootBiasCnt);
+                bz = ClampBias(bootBiasSum[2] / (float)bootBiasCnt);
             }
         }
 
@@ -98,14 +106,14 @@ struct DmFusion {
         float rate = sqrtf(rawGx * rawGx + rawGy * rawGy + rawGz * rawGz);
 
         // 静态检测（ZUPT）：头显静止时锁定偏航并持续微调陀螺零偏
-        const float stillThr = (gyroGate > Rad(1.2f)) ? gyroGate : Rad(1.6f);
+        const float stillThr = (gyroGate > Rad(1.2f)) ? gyroGate : Rad(1.4f);
         const float exitThr  = stillThr * 1.45f;
         bool accStable = (fabsf(na - 9.81f) < 0.45f);
         if (frames > 45) {
             if (!isStill) {
                 if (rate < stillThr && accStable) {
                     stillSec += dt;
-                    if (stillSec >= 0.18f) isStill = true;
+                    if (stillSec >= 0.22f) isStill = true;
                 } else {
                     stillSec = 0.0f;
                 }
@@ -129,11 +137,13 @@ struct DmFusion {
         float ez = aUp[0] * upB[1] - aUp[1] * upB[0];
 
         if (isStill) {
-            // 静止锁定态：在线学习陀螺零偏，同时仅用重力柔顺回正残余水平倾斜（零 Yaw 漂移）
-            const float biasAlpha = (dt < 0.05f) ? (dt * 0.40f) : 0.02f;
-            bx += (g[0] - bx) * biasAlpha;
-            by += (g[1] - by) * biasAlpha;
-            bz += (g[2] - bz) * biasAlpha;
+            // 静止锁定态：仅在原始角速度处于物理零偏范围内时微调零偏并限幅，防止慢动污染零偏导致自转
+            if (gRawMag < Rad(3.0f)) {
+                const float biasAlpha = (dt < 0.05f) ? (dt * 0.15f) : 0.008f;
+                bx = ClampBias(bx + (g[0] - bx) * biasAlpha);
+                by = ClampBias(by + (g[1] - by) * biasAlpha);
+                bz = ClampBias(bz + (g[2] - bz) * biasAlpha);
+            }
 
             const float kStill = 1.8f;
             float gx = kStill * ex, gy = kStill * ey, gz = kStill * ez;
@@ -144,7 +154,10 @@ struct DmFusion {
             float n2 = q2 + hd * ( q0 * gy - q1 * gz + q3 * gx);
             float n3 = q3 + hd * ( q0 * gz + q1 * gy - q2 * gx);
             float nn = sqrtf(n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3);
-            if (nn > 1e-6f) { qw = n0 / nn; qx = n1 / nn; qy = n2 / nn; qz = n3 / nn; }
+            if (nn > 1e-6f) {
+                if (n0 < 0.0f) { n0 = -n0; n1 = -n1; n2 = -n2; n3 = -n3; }
+                qw = n0 / nn; qx = n1 / nn; qy = n2 / nn; qz = n3 / nn;
+            }
             frames++;
             return;
         }
@@ -161,11 +174,11 @@ struct DmFusion {
         float accDev = fabsf(na - 9.81f);
         float kpEff = (accDev < 0.8f) ? 2.2f : ((accDev < 2.0f) ? Kp : 0.35f);
 
-        // 零偏积分（仅在非剧烈运动且加速度平稳时）
+        // 零偏积分（仅在非剧烈运动且加速度平稳时，严格限幅在物理零偏范围内）
         if (rate < Rad(40.0f) && accDev < 1.2f) {
-            bx -= Ki * ex * dt;
-            by -= Ki * ey * dt;
-            bz -= Ki * ez * dt;
+            bx = ClampBias(bx - Ki * ex * dt);
+            by = ClampBias(by - Ki * ey * dt);
+            bz = ClampBias(bz - Ki * ez * dt);
         }
 
         gx = gx + kpEff * ex;
@@ -181,6 +194,7 @@ struct DmFusion {
         float n3 = q3 + hd * ( q0 * gz + q1 * gy - q2 * gx);
         float nn = sqrtf(n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3);
         if (nn < 1e-6f) return;
+        if (n0 < 0.0f) { n0 = -n0; n1 = -n1; n2 = -n2; n3 = -n3; }
         qw = n0 / nn; qx = n1 / nn; qy = n2 / nn; qz = n3 / nn;
         frames++;
     }

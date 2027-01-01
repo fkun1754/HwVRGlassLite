@@ -1450,9 +1450,91 @@ bool DmCf20::Poll(const DmHeadPose& head,
     return true;
 }
 
-// 动态枚举系统已配对/已记住的蓝牙设备，补充到 seenDevs_（解决已配对 CF20 不再主动广播时在列表不可见的问题）
+// 从 Windows BLE 设备接口路径（如 \\?\bthle#dev_f9a31f6e356b#... 或 bthledevice#{uuid}_dev_vid&..._<12hex>）提取 48 位 MAC
+static bool ExtractBleMacFromPath(const std::wstring& path, uint64_t* outAddr) {
+    if (!outAddr) return false;
+    *outAddr = 0;
+    std::wstring low = path;
+    for (size_t i = 0; i < low.size(); ++i) low[i] = (wchar_t)towlower(low[i]);
+
+    auto parse12 = [&](size_t pos) -> bool {
+        if (pos + 12 > low.size()) return false;
+        uint64_t val = 0;
+        for (size_t k = 0; k < 12; ++k) {
+            wchar_t c = low[pos + k];
+            int d = -1;
+            if (c >= L'0' && c <= L'9') d = c - L'0';
+            else if (c >= L'a' && c <= L'f') d = 10 + (c - L'a');
+            else return false;
+            val = (val << 4) | (uint64_t)d;
+        }
+        if (pos + 12 < low.size()) {
+            wchar_t nxt = low[pos + 12];
+            if ((nxt >= L'0' && nxt <= L'9') || (nxt >= L'a' && nxt <= L'f')) return false;
+        }
+        if (val == 0) return false;
+        *outAddr = val;
+        return true;
+    };
+
+    size_t p = low.find(L"dev_");
+    if (p != std::wstring::npos && parse12(p + 4)) return true;
+
+    // 部分 Windows BLE GATT 服务路径把 12 位 MAC 放在下划线之后（如 _f9a31f6e356b# 或 _f9a31f6e356b\）
+    for (size_t i = 0; i + 12 <= low.size(); ++i) {
+        if (i == 0 || low[i - 1] == L'_' || low[i - 1] == L'#' || low[i - 1] == L'\\') {
+            if (parse12(i)) return true;
+        }
+    }
+    return false;
+}
+
+static void SeedPairedBtleInterfaces(DmCf20* owner, const GUID& ifaceGuid, bool forceCf20Uuid) {
+    if (!owner) return;
+    HDEVINFO devs = SetupDiGetClassDevsW(&ifaceGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (devs == INVALID_HANDLE_VALUE) return;
+
+    SP_DEVICE_INTERFACE_DATA did{};
+    did.cbSize = sizeof(did);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devs, NULL, &ifaceGuid, idx, &did); ++idx) {
+        DWORD req = 0;
+        SetupDiGetDeviceInterfaceDetailW(devs, &did, NULL, 0, &req, NULL);
+        if (req == 0) continue;
+        std::vector<uint8_t> buf(req, 0);
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W* det = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        SP_DEVINFO_DATA devInfo{};
+        devInfo.cbSize = sizeof(devInfo);
+        if (!SetupDiGetDeviceInterfaceDetailW(devs, &did, det, req, NULL, &devInfo)) continue;
+
+        std::wstring path(det->DevicePath);
+        uint64_t addr = 0;
+        if (!ExtractBleMacFromPath(path, &addr)) continue;
+
+        wchar_t fname[256] = { 0 };
+        if (!SetupDiGetDeviceRegistryPropertyW(devs, &devInfo, SPDRP_FRIENDLYNAME, NULL,
+                                               (PBYTE)fname, sizeof(fname) - sizeof(wchar_t), NULL) || !fname[0]) {
+            SetupDiGetDeviceRegistryPropertyW(devs, &devInfo, SPDRP_DEVICEDESC, NULL,
+                                              (PBYTE)fname, sizeof(fname) - sizeof(wchar_t), NULL);
+        }
+        std::string nameUtf8 = cf20_rt::WideToUtf8(fname, (uint32_t)wcslen(fname));
+        bool isCf20 = forceCf20Uuid || cf20_rt::IsCf20LocalName(nameUtf8);
+        if (isCf20) {
+            if (nameUtf8.empty()) nameUtf8 = "HUAWEI CF20 (Paired)";
+            owner->OnAdvSeen(addr, (int16_t)-45, nameUtf8.c_str(), forceCf20Uuid, true);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devs);
+}
+
+// 动态枚举系统已配对/已记住的蓝牙设备，补充到 seenDevs_（解决已配对 CF20 不再主动广播时在列表不可见或无法连接的问题）
 static void SeedPairedBluetoothDevices(DmCf20* owner) {
     if (!owner) return;
+    // 1) 优先枚举 Windows BLE 设备接口（精确捕获纯 BLE 已配对的 CF20，即使名称被系统改写或已停止广播）
+    SeedPairedBtleInterfaces(owner, kCf20ServiceGuid, true);
+    SeedPairedBtleInterfaces(owner, kGuidBtleDeviceInterface, false);
+
+    // 2) 兼容枚举 Classic/双模蓝牙设备记录
     HMODULE hBth = LoadLibraryW(L"BluetoothApis.dll");
     if (!hBth) return;
 

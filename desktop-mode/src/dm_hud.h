@@ -17,7 +17,7 @@ struct DmHudData {
 struct DmHud {
     ID3D11Texture2D* tex = NULL;
     ID3D11ShaderResourceView* srv = NULL;
-    uint32_t w = 1400, h = 520;
+    uint32_t w = 1600, h = 580;
     int fontPx = 24;
     std::vector<uint32_t> pixels;
     std::vector<uint8_t> colorBits;

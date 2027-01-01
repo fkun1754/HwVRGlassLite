@@ -14,11 +14,13 @@ void DmHeadYawPitchRoll(const Quat& q, float* yaw, float* pitch, float* roll) {
     if (yaw) *yaw = atan2f(f.x, -f.z);
     if (pitch) *pitch = asinf(f.y > 1 ? 1.0f : (f.y < -1 ? -1.0f : f.y));
     if (roll) {
-        // 把 yaw/pitch 去掉后剩下的滚转
+        // 把 yaw/pitch 去掉后剩下的滚转；必须把 qRoll 规范到 w>=0 半球并 WrapPi，
+        // 避免 q 进入负半球时 atan2f(z, w) 跳到 ±π（乘 2 后在 ±360° 间反复翻转导致画面狂转）
         Quat qYP = QuatFromYawPitchRoll(atan2f(f.x, -f.z), asinf(f.y > 1 ? 1.0f : (f.y < -1 ? -1.0f : f.y)), 0);
         Quat qInv(qYP.w, -qYP.x, -qYP.y, -qYP.z);
         Quat qRoll = QMul(qInv, q);
-        *roll = 2.0f * atan2f(qRoll.z, qRoll.w);
+        if (qRoll.w < 0.0f) { qRoll.w = -qRoll.w; qRoll.x = -qRoll.x; qRoll.y = -qRoll.y; qRoll.z = -qRoll.z; }
+        *roll = WrapPi(2.0f * atan2f(qRoll.z, qRoll.w));
     }
     (void)u; (void)r;
 }

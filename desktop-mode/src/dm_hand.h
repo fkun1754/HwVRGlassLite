@@ -142,8 +142,10 @@ private:
     float           pressSec_    = 0.0f;
     float           pressU_      = 0.0f;
     float           pressV_      = 0.0f;
-    bool            clickLocked_ = false;
-    int             grabScreen_  = -1;
+    bool            clickLocked_   = false;
+    float           scrollVel_     = 0.0f;
+    float           scrollHoldSec_ = 0.0f;
+    int             grabScreen_    = -1;
     Vec3            grabRefPos_{};
     Quat            grabRefRot_{};
 };
@@ -175,14 +177,9 @@ void DmBuildHandSkeleton(const Vec3 joints[21], const Vec3& eyePos,
 // ---------------- Windows SendInput 键鼠派发 ----------------
 class DmHandInputDispatcher {
 public:
-    void Reset() {
-        scrollAccum_ = 0.0f;
-        leftHeld_ = false;
-        rightHeld_ = false;
-        lastAbsX_ = -1;
-        lastAbsY_ = -1;
-        lastWheelMs_ = 0;
-    }
+    DmHandInputDispatcher();
+    ~DmHandInputDispatcher();
+    void Reset();
     // 确保退出或切换模式时释放可能仍按住的鼠标按键
     void ReleaseHeldButtons();
     // 将 DmHandAction 转为 Windows SendInput（严格限制在目标显示器矩形内，避开眼镜屏）
@@ -191,10 +188,20 @@ public:
                   const RECT& glassesRect, bool glassesRectValid);
 
 private:
-    float     scrollAccum_ = 0.0f;
-    bool      leftHeld_    = false;
-    bool      rightHeld_   = false;
-    LONG      lastAbsX_    = -1;
-    LONG      lastAbsY_    = -1;
-    ULONGLONG lastWheelMs_ = 0;
+    static DWORD WINAPI WheelThreadEntry(LPVOID param);
+    void WheelThreadLoop();
+    void EnsureWheelThread();
+    void StopWheelThread();
+
+    bool             leftHeld_    = false;
+    bool             rightHeld_   = false;
+    LONG             lastAbsX_    = -1;
+    LONG             lastAbsY_    = -1;
+
+    CRITICAL_SECTION wheelCs_{};
+    bool             wheelCsInit_ = false;
+    HANDLE           wheelThread_ = NULL;
+    HANDLE           wheelEvent_  = NULL;
+    volatile LONG    wheelStop_   = 0;
+    float            wheelPending_= 0.0f;
 };

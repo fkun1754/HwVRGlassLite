@@ -63,8 +63,8 @@ static void BuildFields(DmSettings* s) {
 }
 // ---------------- 控件创建 ----------------
 static void CreateControls(HWND h) {
-    const int rowH = 22;
-    const int lx = 12, lw = 210, ex = 226, ew = 96;
+    const int rowH = 23;
+    const int lx = 12, lw = 250, ex = 266, ew = 96;
     g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
 
     for (size_t i = 0; i < g_fields.size(); i++) {
@@ -87,7 +87,7 @@ static void CreateControls(HWND h) {
     }
 
     const DmActionInfo* tbl = DmActionTable();
-    int rx = 500, rlw = 180, rbw = 190;
+    int rx = 440, rlw = 210, rbw = 210;
     for (int i = 0; i < DM_A_COUNT; i++) {
         int y = 10 + i * rowH;
         HWND lbl = CreateWindowExW(0, L"STATIC", tbl[i].label, WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -105,12 +105,12 @@ static void CreateControls(HWND h) {
     int bx = 12;
     for (int i = 0; i < 4; i++) {
         HWND b = CreateWindowExW(0, L"BUTTON", btns[i].text, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                 bx, 800, 120, 30, h, (HMENU)(INT_PTR)btns[i].id, NULL, NULL);
+                                 bx, 816, 130, 30, h, (HMENU)(INT_PTR)btns[i].id, NULL, NULL);
         SendMessageW(b, WM_SETFONT, (WPARAM)g_font, TRUE);
-        bx += 130;
+        bx += 140;
     }
     HWND hint = CreateWindowExW(0, L"STATIC", L"点右侧按钮后按下新键即可改键；Ctrl+Alt+S 开关本窗口。改完点“应用并保存”。",
-                                WS_CHILD | WS_VISIBLE | SS_LEFT, 550, 802, 430, 40, h, (HMENU)ID_HINT, NULL, NULL);
+                                WS_CHILD | WS_VISIBLE | SS_LEFT, 580, 818, 450, 40, h, (HMENU)ID_HINT, NULL, NULL);
     SendMessageW(hint, WM_SETFONT, (WPARAM)g_font, TRUE);
 }
 
@@ -258,7 +258,7 @@ void DmUiToggleSettings(DmSettings* st, void (*applyCb)(void)) {
         BuildFields(g_st);
         g_wnd = CreateWindowExW(0, L"DmSettingsWnd", L"华为 VR 桌面模式 · 配置",
                                 WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
-                                120, 60, 1000, 880, NULL, NULL, wc.hInstance, NULL);
+                                120, 40, 1060, 900, NULL, NULL, wc.hInstance, NULL);
     }
     if (!g_wnd) { DmLog("配置窗口：CreateWindowEx 失败 err=%lu", GetLastError()); return; }
     if (IsWindowVisible(g_wnd)) { ShowWindow(g_wnd, SW_HIDE); return; }

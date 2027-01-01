@@ -23,9 +23,11 @@ void DmHandInteractor::ResetState() {
     prevRight_  = false;
     hasLastUv_  = false;
     lastScreen_ = -1;
-    grabScreen_ = -1;
-    pressSec_   = 0.0f;
-    clickLocked_ = false;
+    grabScreen_    = -1;
+    pressSec_      = 0.0f;
+    clickLocked_   = false;
+    scrollVel_     = 0.0f;
+    scrollHoldSec_ = 0.0f;
     filtU_.Reset();
     filtV_.Reset();
 }
@@ -130,11 +132,12 @@ DmHandAction DmHandInteractor::Update(const DmHeadPose& head,
             }
         }
 
-        // 加强静止微抖死区（约 0.28% 屏幕跨度 ≈ 5.4px @ 1080p），悬停时指针稳如磐石
+        // 加强静止微抖死区（约 0.28% 屏幕跨度 ≈ 5.4px @ 1080p）；主动上下滚动时适度放宽死区，避免手部微抖与滚轮争抢命中测试
+        bool scrollingNow = (ctrl.connected && fabsf(ctrl.joyY) > 0.20f && !anyBtnNow);
         float duMove = outU - lastU_;
         float dvMove = outV - lastV_;
         float distMove = sqrtf(duMove * duMove + dvMove * dvMove);
-        float deadzone = (anyBtnNow && !clickLocked_) ? 0.0008f : 0.0028f;
+        float deadzone = (anyBtnNow && !clickLocked_) ? 0.0008f : (scrollingNow ? 0.0085f : 0.0028f);
         bool moved = (!hasLastUv_ || lastScreen_ != hit.screenIdx ||
                       (!clickLocked_ && distMove > deadzone));
         if (moved) {
@@ -164,14 +167,29 @@ DmHandAction DmHandInteractor::Update(const DmHeadPose& head,
         if (rightRise)               act.rightDown = true;
         if (!rightNow && prevRight_) act.rightUp   = true;
 
+        // 3DoF/6DoF 统一速度低通滤波 + 45ms 丢包保持，消除 BLE/HID 采样抖动导致的滚轮卡顿
         if (ctrl.connected && fabsf(ctrl.joyY) > 0.15f) {
-            // 去掉 0.15 死区并做平滑二次响应，细推慢滚、大推快滚；3DoF CF20 触摸板额外提高 2.5 倍滚动速度
             float sgn = (ctrl.joyY >= 0.0f) ? 1.0f : -1.0f;
             float mag = (fabsf(ctrl.joyY) - 0.15f) / 0.85f;
-            float speedMul = (mode_ == DM_HAND_CF20) ? 20.0f : 8.0f;
-            act.scrollDelta = sgn * (0.4f * mag + 0.6f * mag * mag) * dtSec * speedMul;
+            float speedMul = (mode_ == DM_HAND_CF20) ? 20.0f : 8.5f;
+            float targetVel = sgn * (0.4f * mag + 0.6f * mag * mag) * speedMul;
+            float alpha = 1.0f - expf(-dtClamped / 0.045f);
+            scrollVel_ += (targetVel - scrollVel_) * alpha;
+            scrollHoldSec_ = 0.045f;
+        } else if (scrollHoldSec_ > 0.0f) {
+            scrollHoldSec_ -= dtClamped;
+            if (scrollHoldSec_ < 0.0f) scrollHoldSec_ = 0.0f;
+        } else {
+            float decay = expf(-dtClamped / 0.030f);
+            scrollVel_ *= decay;
+            if (fabsf(scrollVel_) < 0.02f) scrollVel_ = 0.0f;
+        }
+        if (fabsf(scrollVel_) >= 0.02f) {
+            act.scrollDelta = scrollVel_ * dtClamped;
         }
     } else {
+        scrollVel_ = 0.0f;
+        scrollHoldSec_ = 0.0f;
         if (!trigNow && prevTrig_)   act.leftUp  = true;
         if (!rightNow && prevRight_) act.rightUp = true;
         if (!gripNow) state_ = DM_IS_IDLE;
@@ -534,6 +552,96 @@ void DmBuildHandSkeleton(const Vec3 joints[21], const Vec3& eyePos,
 }
 
 // ---------------------------------------------------------------- Windows SendInput 派发
+DmHandInputDispatcher::DmHandInputDispatcher() {
+    InitializeCriticalSection(&wheelCs_);
+    wheelCsInit_ = true;
+}
+
+DmHandInputDispatcher::~DmHandInputDispatcher() {
+    StopWheelThread();
+    if (wheelCsInit_) {
+        DeleteCriticalSection(&wheelCs_);
+        wheelCsInit_ = false;
+    }
+}
+
+void DmHandInputDispatcher::EnsureWheelThread() {
+    if (wheelThread_) return;
+    wheelStop_ = 0;
+    if (!wheelEvent_) wheelEvent_ = CreateEventW(NULL, FALSE, FALSE, NULL);
+    wheelThread_ = CreateThread(NULL, 0, WheelThreadEntry, this, 0, NULL);
+}
+
+void DmHandInputDispatcher::StopWheelThread() {
+    if (wheelThread_) {
+        InterlockedExchange(&wheelStop_, 1);
+        if (wheelEvent_) SetEvent(wheelEvent_);
+        WaitForSingleObject(wheelThread_, 500);
+        CloseHandle(wheelThread_);
+        wheelThread_ = NULL;
+    }
+    if (wheelEvent_) {
+        CloseHandle(wheelEvent_);
+        wheelEvent_ = NULL;
+    }
+}
+
+DWORD WINAPI DmHandInputDispatcher::WheelThreadEntry(LPVOID param) {
+    ((DmHandInputDispatcher*)param)->WheelThreadLoop();
+    return 0;
+}
+
+void DmHandInputDispatcher::WheelThreadLoop() {
+    // 独立异步滚轮线程：脱离 90Hz 渲染主线程，用高精度定时以均匀小步长输出 WM_MOUSEWHEEL，彻底消除浏览器/系统滚动卡顿
+    HANDLE timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    LARGE_INTEGER due;
+    due.QuadPart = -100000LL; // 10ms 周期（相对时间，100ns 单位）
+    while (!InterlockedCompareExchange(&wheelStop_, 0, 0)) {
+        float take = 0.0f;
+        EnterCriticalSection(&wheelCs_);
+        if (fabsf(wheelPending_) >= 8.0f) {
+            // 每次 10ms 最多吐出平滑步长（8..48），避免突发大跳变打断浏览器平滑滚动插值
+            float mag = fabsf(wheelPending_);
+            float stepF = (mag > 48.0f) ? 48.0f : mag;
+            take = (wheelPending_ >= 0.0f) ? stepF : -stepF;
+            wheelPending_ -= take;
+        } else {
+            wheelPending_ *= 0.80f;
+            if (fabsf(wheelPending_) < 1.0f) wheelPending_ = 0.0f;
+        }
+        LeaveCriticalSection(&wheelCs_);
+
+        if (fabsf(take) >= 1.0f) {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in.mi.mouseData = (DWORD)(LONG)lroundf(take);
+            SendInput(1, &in, sizeof(INPUT));
+            if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) {
+                WaitForSingleObject(timer, 12);
+            } else {
+                Sleep(10);
+            }
+        } else {
+            if (wheelEvent_) WaitForSingleObject(wheelEvent_, 50);
+            else Sleep(10);
+        }
+    }
+    if (timer) CloseHandle(timer);
+}
+
+void DmHandInputDispatcher::Reset() {
+    if (wheelCsInit_) {
+        EnterCriticalSection(&wheelCs_);
+        wheelPending_ = 0.0f;
+        LeaveCriticalSection(&wheelCs_);
+    }
+    leftHeld_ = false;
+    rightHeld_ = false;
+    lastAbsX_ = -1;
+    lastAbsY_ = -1;
+}
+
 void DmHandInputDispatcher::ReleaseHeldButtons() {
     INPUT inputs[2];
     int n = 0;
@@ -552,7 +660,11 @@ void DmHandInputDispatcher::ReleaseHeldButtons() {
         rightHeld_ = false;
     }
     if (n > 0) SendInput((UINT)n, inputs, sizeof(INPUT));
-    scrollAccum_ = 0.0f;
+    if (wheelCsInit_) {
+        EnterCriticalSection(&wheelCs_);
+        wheelPending_ = 0.0f;
+        LeaveCriticalSection(&wheelCs_);
+    }
 }
 
 void DmHandInputDispatcher::Dispatch(const DmHandAction& act,
@@ -636,27 +748,18 @@ void DmHandInputDispatcher::Dispatch(const DmHandAction& act,
         rightHeld_ = false;
     }
 
-    if (fabsf(act.scrollDelta) > 1e-4f) {
-        scrollAccum_ += act.scrollDelta * (float)WHEEL_DELTA;
-        ULONGLONG nowMs = GetTickCount64();
-        if (fabsf(scrollAccum_) >= 30.0f && (nowMs - lastWheelMs_ >= 16ULL) && count < 4) {
-            LONG step = (LONG)scrollAccum_;
-            if (step > 360) step = 360;
-            else if (step < -360) step = -360;
-            scrollAccum_ -= (float)step;
-            lastWheelMs_ = nowMs;
-            ZeroMemory(&batch[count], sizeof(INPUT));
-            batch[count].type = INPUT_MOUSE;
-            batch[count].mi.dwFlags = MOUSEEVENTF_WHEEL;
-            batch[count].mi.mouseData = (DWORD)step;
-            count++;
-        }
-    } else {
-        scrollAccum_ *= 0.85f;
-        if (fabsf(scrollAccum_) < 1.0f) scrollAccum_ = 0.0f;
-    }
-
     if (count > 0) {
         SendInput((UINT)count, batch, sizeof(INPUT));
+    }
+
+    // 滚轮事件交由独立异步线程以 10ms 均匀节拍发送，绝不阻塞 90Hz 渲染循环
+    if (fabsf(act.scrollDelta) > 1e-4f) {
+        EnsureWheelThread();
+        EnterCriticalSection(&wheelCs_);
+        wheelPending_ += act.scrollDelta * (float)WHEEL_DELTA;
+        if (wheelPending_ > 480.0f) wheelPending_ = 480.0f;
+        else if (wheelPending_ < -480.0f) wheelPending_ = -480.0f;
+        LeaveCriticalSection(&wheelCs_);
+        if (wheelEvent_) SetEvent(wheelEvent_);
     }
 }
