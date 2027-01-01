@@ -33,7 +33,7 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.4";
+static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.5";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -2168,19 +2168,18 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 精简更新日志 =================
-static const wchar_t* kClientVer = L"1.6.4";
+static const wchar_t* kClientVer = L"1.6.5";
 static const wchar_t* kChangelog =
-    L"HwVRGlassLite v1.6.4（华为 VR Glass 轻量客户端）\r\n"
+    L"HwVRGlassLite v1.6.5（华为 VR Glass 轻量客户端）\r\n"
     L"项目主页：https://github.com/fkun1754/HwVRGlassLite\r\n"
     L"\r\n"
-    L"v1.6.4 主要更新：\r\n"
-    L"• 合规驱动架构：安装包不再内置华为原厂私有驱动，运行时自动从已安装的 Steam 6DoF 驱动或官方助手提取\r\n"
-    L"• 外置 OnlyLix的OpenXR（Huawei-Vrglass-Runtime）联动：首页统一「启动 VR 模式 ▾」，支持启动时选择或固定 SteamVR / OnlyLix的OpenXR\r\n"
-    L"• 彻底修复 3DoF IMU 无响应（多 HID 接口冲突过滤）及 3DoF SteamVR 休眠后黑屏无法唤醒问题\r\n"
-    L"• 现代界面与切页性能优化：清晰高 DPI 字体、双缓冲零闪烁切页、全界面按钮防截断；桌面超分最高 3.0×\r\n"
-    L"• 跨模式不断流录屏、3DoF 自动配对/自愈、丝滑滚轮优化与一键诊断日志 ZIP 导出\r\n"
+    L"v1.6.5 更新摘要：\r\n"
+    L"• 合规驱动架构：不再内置华为私有驱动，自动从本机 Steam 6DoF 驱动或官方助手提取\r\n"
+    L"• 外置 OnlyLix的OpenXR 联动：支持统一 VR 启动入口、自动切换模式与防冲突共存\r\n"
+    L"• 界面与性能升级：现代高 DPI 控件、零闪烁切页缓存、桌面超分最高 3.0×\r\n"
+    L"• 体验与稳定性修复：直连/扩展一键互切、3DoF SteamVR 追踪与唤醒修复、一键诊断日志\r\n"
     L"\r\n"
-    L"点击上方「检查更新」检测新版本，或点击「前往 GitHub 查看完整日志」浏览全部历史版本说明。\r\n";
+    L"完整更新说明与历史版本请点击上方「前往 GitHub 查看完整日志」。\r\n";
 
 static BOOL CALLBACK CloseSecondaryProc(HWND w, LPARAM) {
     wchar_t cls[64] = {0};
@@ -2595,7 +2594,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ThemeRefresh();
         g_btnCheckUpd  = Mk(h, L"BUTTON", L"检查更新", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_CHECK, g_fontBold);
         g_btnGithubLog = Mk(h, L"BUTTON", L"前往 GitHub 查看完整日志", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_GITHUB, g_fontUi);
-        g_lblUpdStatus = Mk(h, L"STATIC", L"当前版本：v1.6.4", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_UPD_STATUS, g_fontSub);
+        g_lblUpdStatus = Mk(h, L"STATIC", L"当前版本：v1.6.5", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_UPD_STATUS, g_fontSub);
         g_aboutEdit    = Mk(h, L"EDIT", kChangelog, ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_ABOUT_EDIT, NULL);
         SendMessageW(g_aboutEdit, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
@@ -2648,7 +2647,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
         RECT br2 = { 18, 46, kNavWidth - 12, 66 };
-        DrawTextW(dc, L"Glass Lite v1.6.4", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, L"Glass Lite v1.6.5", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 2) 右侧内容区顶部标题栏 + 运行态胶囊（使用缓存，零进程快照开销）
         const wchar_t* pageTitles[4] = { L"首页概览", L"桌面投屏与空间设置", L"设备与驱动管理", L"常规设置与关于" };
