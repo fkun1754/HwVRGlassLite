@@ -424,7 +424,7 @@ static std::string UiJsonExtractStr(const std::string& json, const char* key) {
 static void UiCheckGithubUpdateAsync(HWND hWnd, const std::wstring& curVer) {
     std::thread([hWnd, curVer]() {
         UpdCheckResult* res = new UpdCheckResult();
-        res->releaseUrl = L"https://github.com/fkun1754/HwVRGlassLite/releases";
+        res->releaseUrl = L"https://github.com/fkun1754/XGlassDesktop/releases";
 
         HINTERNET hSess = WinHttpOpen(L"XGlassDesktop-Updater/1.6",
                                       WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -437,7 +437,7 @@ static void UiCheckGithubUpdateAsync(HWND hWnd, const std::wstring& curVer) {
         WinHttpSetTimeouts(hSess, 6000, 6000, 8000, 8000);
         HINTERNET hConn = WinHttpConnect(hSess, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
         HINTERNET hReq = hConn ? WinHttpOpenRequest(hConn, L"GET",
-                                                    L"/repos/fkun1754/HwVRGlassLite/releases/latest",
+                                                    L"/repos/fkun1754/XGlassDesktop/releases/latest",
                                                     NULL, WINHTTP_NO_REFERER,
                                                     WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                     WINHTTP_FLAG_SECURE) : NULL;

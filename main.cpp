@@ -35,7 +35,7 @@
 
 // ---------------------------------------------------------------- 常量
 static const wchar_t* kAppName    = L"XGlassDesktop";
-static const wchar_t* kTitle      = L"XGlassDesktop VR / AR 头显客户端 v1.6.5";
+static const wchar_t* kTitle      = L"XGlassDesktop VR / AR 头显客户端 v1.6.6";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -1886,7 +1886,7 @@ static void MigrateLegacyBrandNames() {
         };
         const wchar_t* newKeyName = L"{8F3A21C4-6D2B-4E77-9B1C-XGLASSDESKTOP}_is1";
         std::wstring newSub = std::wstring(uninstRoot) + L"\\" + newKeyName;
-        const std::wstring newDisp = L"XGlassDesktop VR / AR 客户端 1.6.5";
+        const std::wstring newDisp = L"XGlassDesktop VR / AR 客户端 1.6.6";
         const std::wstring newIconGrp = L"XGlassDesktop";
         const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
         for (int ki = 0; ki < 2; ki++) {
@@ -2749,12 +2749,12 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 #include "pose.h"        // 手柄姿态微调（旋转, 二级窗口）：必须放在 ExeDir/Fmt/DriverDir/SetMsg/KillSteamVr 之后
 
 // ================= 版本号 + 精简更新日志 =================
-static const wchar_t* kClientVer = L"1.6.5";
+static const wchar_t* kClientVer = L"1.6.6";
 static const wchar_t* kChangelog =
-    L"XGlassDesktop v1.6.5（VR / AR 头显轻量客户端）\r\n"
-    L"项目主页：https://github.com/fkun1754/HwVRGlassLite\r\n"
+    L"XGlassDesktop v1.6.6（VR / AR 头显轻量客户端）\r\n"
+    L"项目主页：https://github.com/fkun1754/XGlassDesktop\r\n"
     L"\r\n"
-    L"v1.6.5 更新摘要：\r\n"
+    L"v1.6.6 更新摘要：\r\n"
     L"• 品牌升级为 XGlassDesktop，支持多品牌 AR 眼镜（RayNeo / XREAL / VITURE / Rokid）与 CV10\r\n"
     L"• 桌面多配置管理（设备绑定自动切换）、立体纯白与宇宙星空 3D 背景、0° 起调平滑跟随与 3.0× 超分\r\n"
     L"• Per-Monitor V2 高 DPI 与 2K 自动缩放，界面清晰锐利、零闪烁切页\r\n"
@@ -3425,7 +3425,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ThemeRefresh();
         g_btnCheckUpd  = Mk(h, L"BUTTON", L"检查更新", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_CHECK, g_fontBold);
         g_btnGithubLog = Mk(h, L"BUTTON", L"前往 GitHub 查看完整日志", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_UPD_GITHUB, g_fontUi);
-        g_lblUpdStatus = Mk(h, L"STATIC", L"当前版本：v1.6.5", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_UPD_STATUS, g_fontSub);
+        g_lblUpdStatus = Mk(h, L"STATIC", L"当前版本：v1.6.6", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_UPD_STATUS, g_fontSub);
         g_aboutEdit    = Mk(h, L"EDIT", kChangelog, ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_ABOUT_EDIT, NULL);
         SendMessageW(g_aboutEdit, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
@@ -3480,7 +3480,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
         RECT br2 = { S(14), S(44), navW - S(8), S(64) };
-        DrawTextW(dc, L"VR / AR v1.6.5", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(dc, L"VR / AR v1.6.6", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 2) 右侧内容区顶部标题栏 + 运行态胶囊（使用缓存，零进程快照开销）
         const wchar_t* pageTitles[4] = { L"首页概览", L"桌面投屏与空间设置", L"设备与驱动管理", L"常规设置与关于" };
@@ -3876,7 +3876,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         case IDC_UPD_GITHUB: {
-            ShellExecuteW(NULL, L"open", L"https://github.com/fkun1754/HwVRGlassLite/releases", NULL, NULL, SW_SHOWNORMAL);
+            ShellExecuteW(NULL, L"open", L"https://github.com/fkun1754/XGlassDesktop/releases", NULL, NULL, SW_SHOWNORMAL);
             SetMsg(L"已打开 GitHub Releases 页面");
             return 0;
         }
