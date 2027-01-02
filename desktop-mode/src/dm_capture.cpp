@@ -1,6 +1,7 @@
 // dm_capture.cpp
 #include "dm_capture.h"
 #include "dm_log.h"
+#include "../../ar_glasses_hid.h"
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
 #include <stdio.h>
@@ -17,7 +18,8 @@ static bool HasGlassesToken(const std::wstring& s) {
     std::wstring u = ToUpperStr(s);
     return u.find(L"HUAWEI") != std::wstring::npos
         || u.find(L"HWV") != std::wstring::npos
-        || u.find(L"AV03") != std::wstring::npos;
+        || u.find(L"AV03") != std::wstring::npos
+        || arglasses::IsArMonitorId(u);
 }
 
 // 通过 QueryDisplayConfig 查 GDI 设备名对应的 EDID 友好名与硬件路径
@@ -360,31 +362,37 @@ bool DmCapture::Acquire() {
     return false;
 }
 
-void DmCapture::UpdateCursor(ID3D11Device* d) {
+void DmCapture::UpdateCursor(ID3D11Device* d, bool forceShape) {
     CURSORINFO ci; ci.cbSize = sizeof(ci);
     if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) { curVisible = false; return; }
     POINT p;
-    if (!GetCursorPos(&p)) { curVisible = false; return; }
-    if (p.x < rect.left || p.x >= rect.right || p.y < rect.top || p.y >= rect.bottom) { curVisible = false; return; }
-    curU = (float)(p.x - rect.left) / (float)(rect.right - rect.left);
-    curV = (float)(p.y - rect.top) / (float)(rect.bottom - rect.top);
-    curVisible = true;
+    bool inRect = GetCursorPos(&p) &&
+                  (p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom);
+    if (inRect) {
+        curU = (float)(p.x - rect.left) / (float)(rect.right - rect.left);
+        curV = (float)(p.y - rect.top) / (float)(rect.bottom - rect.top);
+        curVisible = true;
+    } else {
+        curVisible = false;
+        if (!forceShape) return;
+    }
 
     if (ci.hCursor == curHandle && curSrv) return;
     // 画一次光标
     ICONINFO ii;
     if (!GetIconInfo(ci.hCursor, &ii)) return;
-    curHotX = ii.xHotspot; curHotY = ii.yHotspot;
-    // 记录图标原始尺寸（后面画成 64x64 只是为了采样，显示尺寸要按原始像素算）
+    uint32_t origW = 32, origH = 32;
     {
         BITMAP bm;
-        if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm)) { curW = bm.bmWidth; curH = bm.bmHeight; }
-        else if (ii.hbmMask && GetObject(ii.hbmMask, sizeof(bm), &bm)) { curW = bm.bmWidth; curH = bm.bmHeight / 2; }
-        if (curW <= 0 || curH <= 0) { curW = 32; curH = 32; }
+        if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm)) { origW = (uint32_t)bm.bmWidth; origH = (uint32_t)bm.bmHeight; }
+        else if (ii.hbmMask && GetObject(ii.hbmMask, sizeof(bm), &bm)) { origW = (uint32_t)bm.bmWidth; origH = (uint32_t)(bm.bmHeight / 2); }
+        if (origW == 0 || origH == 0) { origW = 32; origH = 32; }
     }
+    const int S = 64;
+    curHotX = (uint32_t)((ii.xHotspot * S) / origW);
+    curHotY = (uint32_t)((ii.yHotspot * S) / origH);
     if (ii.hbmMask) DeleteObject(ii.hbmMask);
     if (ii.hbmColor) DeleteObject(ii.hbmColor);
-    const int S = 64;
     BITMAPV5HEADER bh; ZeroMemory(&bh, sizeof(bh));
     bh.bV5Size = sizeof(bh);
     bh.bV5Width = S; bh.bV5Height = -S;

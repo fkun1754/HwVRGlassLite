@@ -69,6 +69,7 @@ static void HkSaveBinding(HWND h, const std::wstring& text) {
     g_dpIni = DpIniPath();
     if (text.empty()) WritePrivateProfileStringW(L"hotkeys", kDpActions[g_hkSel].key, NULL, g_dpIni.c_str());
     else              WritePrivateProfileStringW(L"hotkeys", kDpActions[g_hkSel].key, text.c_str(), g_dpIni.c_str());
+    DpSyncActiveProfileSnapshot();
     HkRefreshList(h);
     wchar_t b[256];
     swprintf(b, 256, L"%ls  →  %ls", kDpActions[g_hkSel].cn, text.empty() ? L"已清除（回到默认）" : text.c_str());
@@ -110,20 +111,20 @@ static int HkPadPoll() {
 static LRESULT CALLBACK HotkeyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
-        HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+        EnsureFonts();
+        HFONT f = g_fontUi;
         HWND lb = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                  12, 34, 536, 300, h, (HMENU)IDC_HK_LIST, NULL, NULL);
+                                  S(12), S(20), S(536), S(310), h, (HMENU)IDC_HK_LIST, NULL, NULL);
         SendMessageW(lb, WM_SETFONT, (WPARAM)f, TRUE);
         HWND hi = CreateWindowExW(WS_EX_CLIENTEDGE, L"STATIC",
                                   L"点一行开始监听，然后按下 组合键 / 鼠标键 / 手柄键（Esc 取消，Backspace 清除）",
                                   WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE,
-                                  12, 342, 536, 44, h, (HMENU)IDC_HK_HINT, NULL, NULL);
+                                  S(12), S(340), S(536), S(44), h, (HMENU)IDC_HK_HINT, NULL, NULL);
         SendMessageW(hi, WM_SETFONT, (WPARAM)f, TRUE);
         auto btn = [&](const wchar_t* t, int x, int cx, int id) {
             HWND b = CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_OWNERDRAW,
-                                     x, 396, cx, 32, h, (HMENU)(INT_PTR)id, NULL, NULL);
+                                     S(x), S(396), S(cx), S(32), h, (HMENU)(INT_PTR)id, NULL, NULL);
             SendMessageW(b, WM_SETFONT, (WPARAM)f, TRUE);
         };
         btn(L"清除绑定", 12, 120, IDC_HK_CLEAR);
@@ -168,6 +169,7 @@ static LRESULT CALLBACK HotkeyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id == IDC_HK_DEF) {
             for (int i = 0; i < kDpActionCount; i++)
                 WritePrivateProfileStringW(L"hotkeys", kDpActions[i].key, NULL, DpIniPath().c_str());
+            DpSyncActiveProfileSnapshot();
             HkRefreshList(h);
             HkSetHint(h, L"已恢复内置默认热键");
             return 0;
@@ -234,12 +236,12 @@ static void OpenHotkeyEditor(HWND owner) {
         WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
         wc.lpfnWndProc = HotkeyWndProc; wc.hInstance = GetModuleHandleW(NULL);
         wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = g_brBg;
-        wc.lpszClassName = L"HwVRGlassLiteHotkey";
+        wc.lpszClassName = L"XGlassDesktopHotkey";
         RegisterClassW(&wc); reg = true;
     }
-    g_hkWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"HwVRGlassLiteHotkey", L"自定义快捷键（按键 / 鼠标 / 手柄）",
+    g_hkWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"XGlassDesktopHotkey", L"自定义快捷键（按键 / 鼠标 / 手柄）",
                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 568, 480, owner, NULL, GetModuleHandleW(NULL), NULL);
+                              CW_USEDEFAULT, CW_USEDEFAULT, S(568), S(480), owner, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(g_hkWnd, SW_SHOW);
     CenterWindow(g_hkWnd);
 }

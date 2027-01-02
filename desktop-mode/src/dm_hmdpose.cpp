@@ -19,8 +19,10 @@ static std::vector<std::wstring> BuildHmdCandidates() {
     v.push_back(exe + L"\\..\\steamVRDriver\\huaweiVR\\bin\\win64");
     v.push_back(exe + L"\\steamVRDriver\\huaweiVR\\bin\\win64");
     // 2) 注册表记录的客户端 / 官方助手安装目录
-    const wchar_t* keys[] = { L"SOFTWARE\\HwVRGlassLite", L"SOFTWARE\\WOW6432Node\\HwVRGlassLite" };
-    for (int k = 0; k < 2; k++) {
+    const wchar_t* keys[] = { L"SOFTWARE\\XGlassDesktop", L"SOFTWARE\\WOW6432Node\\XGlassDesktop",
+                              L"SOFTWARE\\HWlite", L"SOFTWARE\\WOW6432Node\\HWlite",
+                              L"SOFTWARE\\HwVRGlassLite", L"SOFTWARE\\WOW6432Node\\HwVRGlassLite" };
+    for (int k = 0; k < 4; k++) {
         wchar_t buf[MAX_PATH] = {0}; DWORD sz = sizeof(buf);
         if (RegGetValueW(HKEY_LOCAL_MACHINE, keys[k], L"InstallPath", RRF_RT_REG_SZ, NULL, buf, &sz) == ERROR_SUCCESS && buf[0])
             v.push_back(std::wstring(buf) + L"\\steamVRDriver\\huaweiVR\\bin\\win64");

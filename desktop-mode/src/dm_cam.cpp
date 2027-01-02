@@ -197,15 +197,20 @@ void DmCam::LoadDefaultCalib() {
 void DmCam::TryLoadCamPatchIni() {
     LoadDefaultCalib();
     std::wstring dir = DmExeDir();
-    std::wstring candidates[4] = {
+    std::wstring candidates[5] = {
+        dir + L"\\..\\steamVRDriver\\huaweiVR\\bin\\win64\\cam_patch.ini",
+        dir + L"\\..\\patch\\cam_patch.ini",
         dir + L"\\cam_patch.ini",
         dir + L"\\..\\cam_patch.ini",
-        dir + L"\\..\\patch\\cam_patch.ini",
         dir + L"\\..\\driver\\cam_patch.ini",
     };
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (GetFileAttributesW(candidates[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         const wchar_t* ini = candidates[i].c_str();
+        wchar_t chk1[32] = {0}, chk2[32] = {0};
+        GetPrivateProfileStringW(L"patch", L"cam_bouguet", L"", chk1, 32, ini);
+        GetPrivateProfileStringW(L"patch", L"cam_proj_sx", L"", chk2, 32, ini);
+        if (!chk1[0] && !chk2[0]) continue;   // 跳过缺失标定参数的空壳文件
         calib.rectYpr[0][0] = ReadPatchFloat(ini, L"cam_r0_yaw",   calib.rectYpr[0][0]);
         calib.rectYpr[0][1] = ReadPatchFloat(ini, L"cam_r0_pitch", calib.rectYpr[0][1]);
         calib.rectYpr[0][2] = ReadPatchFloat(ini, L"cam_r0_roll",  calib.rectYpr[0][2]);

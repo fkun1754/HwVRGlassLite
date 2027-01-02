@@ -15,9 +15,11 @@
 #define IDC_DP_DOFMODE      1205
 #define IDC_DP_HANDMODE     1206
 #define IDC_DP_BGPICK       1207
+#define IDC_DP_DRAGMOD      1208
 
 #define IDC_DP_HUD          1216
 #define IDC_DP_AUTOREZERO   1217
+#define IDC_DP_SPATIAL_CUR  1218
 #define IDC_DP_MONREF       1219
 #define IDC_DP_VD_ADD       1220
 #define IDC_DP_VD_DEL       1221
@@ -27,6 +29,13 @@
 #define IDC_DP_CTRLBIND     1235
 #define IDC_DP_CF20PAIR     1236
 #define IDC_DP_ZERO         1232
+
+#define IDC_DP_PROF_LBL     1240
+#define IDC_DP_PROF_COMBO   1241
+#define IDC_DP_PROF_ADD     1242
+#define IDC_DP_PROF_REN     1243
+#define IDC_DP_PROF_BIND    1244
+#define IDC_DP_PROF_DEL     1245
 
 #define IDC_DP_MON_CHK_BASE 1260   // 最多 4 块屏幕的复选框 (1260..1263)
 #define IDC_DP_SL_BASE      1300
@@ -43,6 +52,12 @@ static void DpBeginRestoreVirtualDisplays();
 static void DpShutdownVirtualDisplays();
 static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH);
 static void DpShowRemoveVirtualDialog(HWND owner);
+static void DpSyncActiveProfileSnapshot();
+static void DpSyncGlobalCf20FromActiveIni();
+static void DpReloadAllControls(HWND h);
+static void DpSyncHandModeButtons(HWND h);
+static bool DpSwitchProfile(HWND h, int targetId, bool isAuto, bool saveCurrent = true);
+static void DpCheckDeviceAutoSwitch(HWND h, bool forceCheck);
 
 struct DpVirtualDisp {
     int serial = 0;
@@ -73,6 +88,7 @@ static bool g_dpRecOn = false;
 static std::wstring g_dpLastCapFile;
 static std::vector<HWND> g_dpCtrls;
 static HWND g_dpBgCombo = NULL;
+static HWND g_dpProfCombo = NULL;
 static HWND g_dpMonChecks[kDpMaxMonChecks] = {0};
 static HWND g_dpMonEmptyLbl = NULL;
 
@@ -130,7 +146,7 @@ static const DpSliderDef kDpSliders[] = {
     { L"不透明度",     L"%",  L"display", L"opacity",     10.0, 100.0, 100.0,  0.01,   1, 0 },
     { L"画面超分",     L"×",  L"display", L"superres",     1.0,   3.0,   1.5,   1.0,  10, 1 },
     { L"画面锐化",     L"%",  L"display", L"sharpness",    0.0, 100.0,  35.0,  0.01,   1, 0 },
-    { L"跟随范围",     L"°",  L"mode",    L"follow_range", 8.0,  45.0,  20.0,   1.0,   1, 0 },
+    { L"跟随范围",     L"°",  L"mode",    L"follow_range", 0.0,  45.0,  20.0,   1.0,   1, 0 },
     { L"跟随延迟",     L"s",  L"mode",    L"settle",       0.0,   3.0,   1.0,   1.0,  10, 1 },
 };
 static const int kDpSliderCount = (int)(sizeof(kDpSliders) / sizeof(kDpSliders[0]));
@@ -200,6 +216,7 @@ static void DpWriteAllSliders(HWND h) {
         if (v > d.hi) v = d.hi;
         DpSetFloat(d.sec, d.key, v * d.iniMul);
     }
+    DpSyncActiveProfileSnapshot();
 }
 
 static void DpRefreshFollowSliders(HWND h) {
@@ -255,7 +272,8 @@ static bool DpHasGlassesToken(const std::wstring& s) {
     for (size_t i = 0; i < u.size(); i++) u[i] = (wchar_t)towupper(u[i]);
     return u.find(L"HUAWEI") != std::wstring::npos
         || u.find(L"HWV") != std::wstring::npos
-        || u.find(L"AV03") != std::wstring::npos;
+        || u.find(L"AV03") != std::wstring::npos
+        || arglasses::IsArMonitorId(u);
 }
 
 static void DpQueryEdidInfo(const std::wstring& gdiDev, std::wstring* friendlyOut, std::wstring* pathOut) {
@@ -299,7 +317,8 @@ static BOOL CALLBACK DpMonEnumProc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
         physW = (int)dm.dmPelsWidth;
         physH = (int)dm.dmPelsHeight;
     }
-    if ((physW == 3200 && physH == 1600) || (physW == 1600 && physH == 3200))
+    if ((physW == 3200 && physH == 1600) || (physW == 1600 && physH == 3200) ||
+        (physW == 3840 && (physH == 1080 || physH == 1200) && arglasses::IsConnected()))
         return TRUE;
 
     std::wstring devStr, devId;
@@ -373,6 +392,7 @@ static void DpSaveSelectedMonitors(HWND h, int toggledId) {
         WritePrivateProfileStringW(L"display", L"monitor_device", firstDev.c_str(), g_dpIni.c_str());
     }
     WritePrivateProfileStringW(L"display", L"monitors", joined.c_str(), g_dpIni.c_str());
+    DpSyncActiveProfileSnapshot();
     (void)h;
 }
 
@@ -425,8 +445,8 @@ static void DpRefreshMonitorChecks(HWND h) {
 static void DpFillBgCombo(HWND h) {
     if (!g_dpBgCombo) return;
     SendMessageW(g_dpBgCombo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"渐变天空");
-    SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"官方 360° 全景");
+    SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"星空宇宙（立体）");
+    SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"明亮云端露台");
     SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"纯黑背景");
     SendMessageW(g_dpBgCombo, CB_ADDSTRING, 0, (LPARAM)L"双目摄像头透视");
     std::vector<std::wstring> list = DpPanoList();
@@ -493,6 +513,7 @@ static void DpPickBackground(HWND owner, int panoKind) {
     DpSetInt(L"background", L"venv", 2);
     WritePrivateProfileStringW(L"background", L"panorama", file, g_dpIni.c_str());
     DpFillBgCombo(owner);
+    DpSyncActiveProfileSnapshot();
 }
 
 static void DpShowBgImportMenu(HWND h) {
@@ -523,8 +544,673 @@ static void DpShowBgImportMenu(HWND h) {
 // 移除旧方向微调按钮：改为在桌面模式中按住自定义修饰键（默认 Ctrl+Alt）拖动任务栏直接移动窗口
 static HWND g_dpDragHint = NULL;
 
+// ================ 多配置管理（profiles\profiles.ini + profiles\<id>.ini） ================
+// 3DoF 手柄配对信息 [cf20] 全局共享；[cf20_bind]、[ctrl_bind] 等其余全部参数分配置独立保存。
+struct DpProfileMeta {
+    int id = 1;
+    std::wstring name;
+    std::wstring bind;
+    std::wstring bindName;
+};
+
+static std::vector<DpProfileMeta> g_dpProfiles;
+static int g_dpActiveProfId = 1;
+static int g_dpProfNextId = 2;
+static std::vector<std::pair<std::wstring, std::wstring>> g_dpGlobalCf20;
+static bool g_dpProfReady = false;
+static std::wstring g_lastBoundDevKey;
+static std::wstring g_dpManualOverrideDev;
+
+static std::wstring DpTrimW(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) a++;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
+    return s.substr(a, b - a);
+}
+
+static std::wstring DpLowerW(const std::wstring& s) {
+    std::wstring r = s;
+    for (size_t i = 0; i < r.size(); i++) r[i] = (wchar_t)towlower(r[i]);
+    return r;
+}
+
+static std::wstring DpProfilesDir() {
+    if (g_dpIni.empty()) g_dpIni = DpIniPath();
+    size_t p = g_dpIni.find_last_of(L"\\/");
+    std::wstring dir = (p == std::wstring::npos) ? L"." : g_dpIni.substr(0, p);
+    return dir + L"\\profiles";
+}
+
+static std::wstring DpProfilesMetaPath() {
+    return DpProfilesDir() + L"\\profiles.ini";
+}
+
+static std::wstring DpProfileFilePath(int id) {
+    wchar_t buf[32];
+    swprintf(buf, 32, L"\\%d.ini", id);
+    return DpProfilesDir() + buf;
+}
+
+static std::wstring DpProfileBindLabel(const DpProfileMeta& pm) {
+    if (!pm.bindName.empty()) return pm.bindName;
+    return pm.bind;
+}
+
+static bool DpReadTextFileW(const std::wstring& path, std::wstring* out) {
+    if (out) out->clear();
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    DWORD sz = GetFileSize(hf, NULL);
+    if (sz == INVALID_FILE_SIZE || sz == 0) { CloseHandle(hf); return true; }
+    std::vector<BYTE> raw(sz);
+    DWORD rd = 0;
+    BOOL ok = ReadFile(hf, raw.data(), sz, &rd, NULL);
+    CloseHandle(hf);
+    if (!ok) return false;
+    raw.resize(rd);
+    if (rd >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
+        size_t wc = (rd - 2) / 2;
+        if (out && wc > 0) {
+            out->resize(wc);
+            memcpy(&(*out)[0], raw.data() + 2, wc * 2);
+        }
+        return true;
+    }
+    const char* ptr = reinterpret_cast<const char*>(raw.data());
+    int len = (int)rd;
+    UINT cp = CP_ACP;
+    if (rd >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
+        ptr += 3; len -= 3; cp = CP_UTF8;
+    } else {
+        int testU8 = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ptr, len, NULL, 0);
+        if (testU8 > 0) cp = CP_UTF8;
+    }
+    if (len > 0 && out) {
+        int wl = MultiByteToWideChar(cp, 0, ptr, len, NULL, 0);
+        if (wl > 0) {
+            out->resize(wl);
+            MultiByteToWideChar(cp, 0, ptr, len, &(*out)[0], wl);
+        }
+    }
+    return true;
+}
+
+static bool DpWriteTextFileAtomicUtf16(const std::wstring& path, const std::wstring& text) {
+    size_t sl = path.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) {
+        SHCreateDirectoryExW(NULL, path.substr(0, sl).c_str(), NULL);
+    }
+    std::wstring tmp = path + L".tmp";
+    HANDLE hf = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    BYTE bom[2] = { 0xFF, 0xFE };
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, bom, 2, &wr, NULL);
+    if (ok && !text.empty()) {
+        ok = WriteFile(hf, text.data(), (DWORD)(text.size() * sizeof(wchar_t)), &wr, NULL);
+    }
+    FlushFileBuffers(hf);
+    CloseHandle(hf);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        Sleep(15);
+        if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            HANDLE hd = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hd != INVALID_HANDLE_VALUE) {
+                WriteFile(hd, bom, 2, &wr, NULL);
+                if (!text.empty()) WriteFile(hd, text.data(), (DWORD)(text.size() * sizeof(wchar_t)), &wr, NULL);
+                FlushFileBuffers(hd);
+                CloseHandle(hd);
+                DeleteFileW(tmp.c_str());
+                WritePrivateProfileStringW(NULL, NULL, NULL, path.c_str());
+                return true;
+            }
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+    }
+    WritePrivateProfileStringW(NULL, NULL, NULL, path.c_str());
+    return true;
+}
+
+static void DpSplitIniSections(const std::wstring& src,
+                               std::wstring* outStripped,
+                               std::vector<std::pair<std::wstring, std::wstring>>* outCf20,
+                               bool* outHasCf20Sec) {
+    if (outStripped) outStripped->clear();
+    if (outCf20) outCf20->clear();
+    if (outHasCf20Sec) *outHasCf20Sec = false;
+    std::wstring curSec;
+    size_t pos = 0, n = src.size();
+    while (pos < n) {
+        size_t eol = src.find(L'\n', pos);
+        if (eol == std::wstring::npos) eol = n;
+        std::wstring line = src.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        pos = (eol < n) ? (eol + 1) : n;
+
+        std::wstring tr = DpTrimW(line);
+        if (tr.size() >= 2 && tr.front() == L'[' && tr.back() == L']') {
+            curSec = DpLowerW(DpTrimW(tr.substr(1, tr.size() - 2)));
+            if (curSec == L"cf20" && outHasCf20Sec) *outHasCf20Sec = true;
+            if (curSec != L"cf20" && curSec != L"debug") {
+                if (outStripped) {
+                    if (!outStripped->empty()) *outStripped += L"\r\n";
+                    *outStripped += tr + L"\r\n";
+                }
+            }
+            continue;
+        }
+        if (curSec == L"cf20") {
+            if (!tr.empty() && tr[0] != L';' && tr[0] != L'#') {
+                size_t eq = tr.find(L'=');
+                if (eq != std::wstring::npos && outCf20) {
+                    std::wstring k = DpTrimW(tr.substr(0, eq));
+                    std::wstring v = DpTrimW(tr.substr(eq + 1));
+                    if (!k.empty()) {
+                        bool updated = false;
+                        for (size_t i = 0; i < outCf20->size(); i++) {
+                            if (_wcsicmp((*outCf20)[i].first.c_str(), k.c_str()) == 0) {
+                                (*outCf20)[i].second = v;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated) outCf20->push_back(std::make_pair(k, v));
+                    }
+                }
+            }
+        } else if (curSec == L"debug") {
+            // 排除 [debug] 临时命令节
+        } else {
+            if (outStripped && !tr.empty()) {
+                *outStripped += line + L"\r\n";
+            }
+        }
+    }
+}
+
+static void DpSaveProfilesMeta() {
+    std::wstring out;
+    wchar_t buf[128];
+    swprintf(buf, 128, L"[meta]\r\nactive=%d\r\ncount=%d\r\nnext_id=%d\r\n",
+             g_dpActiveProfId, (int)g_dpProfiles.size(), g_dpProfNextId);
+    out += buf;
+    for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+        swprintf(buf, 128, L"\r\n[p_%d]\r\n", g_dpProfiles[i].id);
+        out += buf;
+        out += L"name=" + g_dpProfiles[i].name + L"\r\n";
+        out += L"bind=" + g_dpProfiles[i].bind + L"\r\n";
+        out += L"bind_name=" + g_dpProfiles[i].bindName + L"\r\n";
+    }
+    out += L"\r\n[global_cf20]\r\n";
+    for (size_t i = 0; i < g_dpGlobalCf20.size(); i++) {
+        out += g_dpGlobalCf20[i].first + L"=" + g_dpGlobalCf20[i].second + L"\r\n";
+    }
+    DpWriteTextFileAtomicUtf16(DpProfilesMetaPath(), out);
+}
+
+static void DpSyncGlobalCf20FromActiveIni() {
+    if (!g_dpProfReady) return;
+    WritePrivateProfileStringW(NULL, NULL, NULL, g_dpIni.c_str());
+    std::wstring raw;
+    if (!DpReadTextFileW(g_dpIni, &raw)) return;
+    std::vector<std::pair<std::wstring, std::wstring>> cf20;
+    bool hasCf = false;
+    DpSplitIniSections(raw, NULL, &cf20, &hasCf);
+    if (hasCf) {
+        g_dpGlobalCf20 = cf20;
+        DpSaveProfilesMeta();
+    }
+}
+
+static void DpSyncActiveProfileSnapshot() {
+    if (!g_dpProfReady || g_dpLoading) return;
+    WritePrivateProfileStringW(NULL, NULL, NULL, g_dpIni.c_str());
+    std::wstring raw;
+    if (!DpReadTextFileW(g_dpIni, &raw)) return;
+    std::wstring stripped;
+    std::vector<std::pair<std::wstring, std::wstring>> cf20;
+    bool hasCf = false;
+    DpSplitIniSections(raw, &stripped, &cf20, &hasCf);
+    DpWriteTextFileAtomicUtf16(DpProfileFilePath(g_dpActiveProfId), stripped);
+    if (hasCf && cf20 != g_dpGlobalCf20) {
+        g_dpGlobalCf20 = cf20;
+        DpSaveProfilesMeta();
+    }
+}
+
+static DpProfileMeta* DpFindProfileById(int id) {
+    for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+        if (g_dpProfiles[i].id == id) return &g_dpProfiles[i];
+    }
+    return NULL;
+}
+
+static int DpFindProfileByBind(const std::wstring& bindKey) {
+    if (bindKey.empty()) return -1;
+    for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+        if (_wcsicmp(g_dpProfiles[i].bind.c_str(), bindKey.c_str()) == 0) return g_dpProfiles[i].id;
+    }
+    return -1;
+}
+
+static void DpRefreshProfileCombo(HWND h) {
+    if (!g_dpProfCombo) return;
+    bool prevLoad = g_dpLoading;
+    g_dpLoading = true;
+    SendMessageW(g_dpProfCombo, CB_RESETCONTENT, 0, 0);
+    int selIdx = 0;
+    for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+        const DpProfileMeta& pm = g_dpProfiles[i];
+        std::wstring disp = pm.name;
+        if (!pm.bind.empty()) {
+            disp += L" [";
+            disp += DpProfileBindLabel(pm);
+            disp += L"]";
+        }
+        SendMessageW(g_dpProfCombo, CB_ADDSTRING, 0, (LPARAM)disp.c_str());
+        if (pm.id == g_dpActiveProfId) selIdx = (int)i;
+    }
+    if (!g_dpProfiles.empty()) SendMessageW(g_dpProfCombo, CB_SETCURSEL, selIdx, 0);
+    g_dpLoading = prevLoad;
+    (void)h;
+}
+
+static void DpInitProfiles() {
+    std::wstring pDir = DpProfilesDir();
+    SHCreateDirectoryExW(NULL, pDir.c_str(), NULL);
+    std::wstring metaPath = DpProfilesMetaPath();
+    DWORD attr = GetFileAttributesW(metaPath.c_str());
+    g_dpProfiles.clear();
+    g_dpGlobalCf20.clear();
+
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        // 首次迁移：创建默认配置 1，剥离 [cf20]/[debug] 保存至 profiles\1.ini，备份 [cf20] 至 [global_cf20]
+        WritePrivateProfileStringW(NULL, NULL, NULL, g_dpIni.c_str());
+        std::wstring raw, stripped;
+        bool hasCf = false;
+        DpReadTextFileW(g_dpIni, &raw);
+        DpSplitIniSections(raw, &stripped, &g_dpGlobalCf20, &hasCf);
+        DpProfileMeta def;
+        def.id = 1;
+        def.name = L"默认配置";
+        def.bind = L"";
+        g_dpProfiles.push_back(def);
+        g_dpActiveProfId = 1;
+        g_dpProfNextId = 2;
+        DpWriteTextFileAtomicUtf16(DpProfileFilePath(1), stripped);
+        DpSaveProfilesMeta();
+        g_dpProfReady = true;
+        return;
+    }
+
+    WritePrivateProfileStringW(NULL, NULL, NULL, metaPath.c_str());
+    g_dpActiveProfId = (int)GetPrivateProfileIntW(L"meta", L"active", 1, metaPath.c_str());
+    g_dpProfNextId   = (int)GetPrivateProfileIntW(L"meta", L"next_id", 2, metaPath.c_str());
+
+    // 枚举所有 [p_<id>] 与 [global_cf20]
+    std::wstring metaRaw;
+    if (DpReadTextFileW(metaPath, &metaRaw)) {
+        std::wstring curSec;
+        int curId = -1;
+        DpProfileMeta curMeta;
+        auto flushCur = [&]() {
+            if (curId > 0) {
+                if (curMeta.name.empty()) {
+                    wchar_t nb[32]; swprintf(nb, 32, L"配置 %d", curId);
+                    curMeta.name = nb;
+                }
+                g_dpProfiles.push_back(curMeta);
+                if (curId >= g_dpProfNextId) g_dpProfNextId = curId + 1;
+            }
+            curId = -1;
+        };
+        size_t pos = 0, n = metaRaw.size();
+        while (pos < n) {
+            size_t eol = metaRaw.find(L'\n', pos);
+            if (eol == std::wstring::npos) eol = n;
+            std::wstring line = metaRaw.substr(pos, eol - pos);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            pos = (eol < n) ? (eol + 1) : n;
+            std::wstring tr = DpTrimW(line);
+            if (tr.empty() || tr[0] == L';' || tr[0] == L'#') continue;
+            if (tr.size() >= 2 && tr.front() == L'[' && tr.back() == L']') {
+                flushCur();
+                curSec = DpLowerW(DpTrimW(tr.substr(1, tr.size() - 2)));
+                if (curSec.size() > 2 && curSec[0] == L'p' && curSec[1] == L'_') {
+                    int id = _wtoi(curSec.c_str() + 2);
+                    if (id > 0) {
+                        curId = id;
+                        curMeta = DpProfileMeta();
+                        curMeta.id = id;
+                    }
+                }
+                continue;
+            }
+            size_t eq = tr.find(L'=');
+            if (eq == std::wstring::npos) continue;
+            std::wstring k = DpLowerW(DpTrimW(tr.substr(0, eq)));
+            std::wstring v = DpTrimW(tr.substr(eq + 1));
+            if (curId > 0) {
+                if (k == L"name") curMeta.name = v;
+                else if (k == L"bind") curMeta.bind = v;
+                else if (k == L"bind_name") curMeta.bindName = v;
+            } else if (curSec == L"global_cf20" && !k.empty()) {
+                g_dpGlobalCf20.push_back(std::make_pair(DpTrimW(tr.substr(0, eq)), v));
+            }
+        }
+        flushCur();
+    }
+
+    if (g_dpProfiles.empty()) {
+        DpProfileMeta def;
+        def.id = 1; def.name = L"默认配置"; def.bind = L"";
+        g_dpProfiles.push_back(def);
+        g_dpActiveProfId = 1;
+        if (g_dpProfNextId < 2) g_dpProfNextId = 2;
+        std::wstring raw, stripped;
+        DpReadTextFileW(g_dpIni, &raw);
+        DpSplitIniSections(raw, &stripped, NULL, NULL);
+        DpWriteTextFileAtomicUtf16(DpProfileFilePath(1), stripped);
+        DpSaveProfilesMeta();
+    }
+    if (!DpFindProfileById(g_dpActiveProfId)) {
+        g_dpActiveProfId = g_dpProfiles[0].id;
+    }
+    g_dpProfReady = true;
+    // 确保活动配置快照文件与全局 [cf20] 同步
+    if (GetFileAttributesW(DpProfileFilePath(g_dpActiveProfId).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        DpSyncActiveProfileSnapshot();
+    } else {
+        DpSyncGlobalCf20FromActiveIni();
+    }
+}
+
+static bool DpSwitchProfile(HWND h, int targetId, bool isAuto, bool saveCurrent) {
+    if (!g_dpProfReady) return false;
+    DpProfileMeta* target = DpFindProfileById(targetId);
+    if (!target) return false;
+
+    // 1) 读取当前活动 desktop_mode.ini 的 [cf20] 保护全局 3DoF 手柄配对，并同步至 [global_cf20]
+    WritePrivateProfileStringW(NULL, NULL, NULL, g_dpIni.c_str());
+    std::wstring curRaw, curStripped;
+    std::vector<std::pair<std::wstring, std::wstring>> curCf20;
+    bool curHasCf = false;
+    if (DpReadTextFileW(g_dpIni, &curRaw)) {
+        DpSplitIniSections(curRaw, &curStripped, &curCf20, &curHasCf);
+        if (curHasCf) {
+            g_dpGlobalCf20 = curCf20;
+        }
+        // 2) 将当前活动配置（剔除 [cf20] 与 [debug]）保存回 profiles\<curActiveId>.ini
+        if (saveCurrent && DpFindProfileById(g_dpActiveProfId) != NULL) {
+            DpWriteTextFileAtomicUtf16(DpProfileFilePath(g_dpActiveProfId), curStripped);
+        }
+    }
+
+    // 3) 读取目标配置 profiles\<targetId>.ini 并拼回全局 [cf20]，原子写入 desktop_mode.ini
+    std::wstring tgtRaw, tgtStripped;
+    if (DpReadTextFileW(DpProfileFilePath(targetId), &tgtRaw)) {
+        DpSplitIniSections(tgtRaw, &tgtStripped, NULL, NULL);
+    }
+    std::wstring merged = tgtStripped;
+    if (!merged.empty() && merged.back() != L'\n') merged += L"\r\n";
+    if (!g_dpGlobalCf20.empty()) {
+        merged += L"\r\n[cf20]\r\n";
+        for (size_t i = 0; i < g_dpGlobalCf20.size(); i++) {
+            merged += g_dpGlobalCf20[i].first + L"=" + g_dpGlobalCf20[i].second + L"\r\n";
+        }
+    }
+    DpWriteTextFileAtomicUtf16(g_dpIni, merged);
+    // 写入 profile_id 标记以便 HwVRDesktop.exe 热重载时识别完整配置切换（刷新多屏布局等）
+    DpSetInt(L"general", L"profile_id", targetId);
+
+    // 4) 更新 profiles.ini active
+    g_dpActiveProfId = targetId;
+    DpSaveProfilesMeta();
+
+    // 5) 刷新桌面配置页全部控件
+    if (h) DpReloadAllControls(h);
+
+    // 6) 底部状态提示
+    if (isAuto) SetMsg(Fmt(L"已按设备自动切换桌面配置：%ls", target->name.c_str()));
+    else        SetMsg(Fmt(L"已切换桌面配置：%ls", target->name.c_str()));
+    return true;
+}
+
+static std::wstring DpBindPrefix(const std::wstring& bindId) {
+    std::wstring low = DpLowerW(DpTrimW(bindId));
+    if (low.rfind(L"cv10:", 0) == 0) return L"cv10:";
+    if (low.rfind(L"ar:", 0) == 0) {
+        size_t u1 = low.find(L'_', 3);
+        if (u1 != std::wstring::npos) {
+            size_t u2 = low.find(L'_', u1 + 1);
+            if (u2 != std::wstring::npos) return low.substr(0, u2 + 1); // ar:vid4_pid4_
+        }
+        return L"ar:";
+    }
+    return L"";
+}
+
+static int DpFindProfileByBindPrefixUnique(const std::wstring& prefix) {
+    if (prefix.empty()) return -1;
+    int hitId = -1;
+    int hitCount = 0;
+    for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+        if (g_dpProfiles[i].bind.empty()) continue;
+        std::wstring pfx = DpBindPrefix(g_dpProfiles[i].bind);
+        if (!pfx.empty() && _wcsicmp(pfx.c_str(), prefix.c_str()) == 0) {
+            hitId = g_dpProfiles[i].id;
+            hitCount++;
+        }
+    }
+    return (hitCount == 1) ? hitId : -1;
+}
+
+static std::wstring DpConnectedDevicesSig(const std::vector<DpBindDevice>& devs) {
+    std::wstring sig;
+    for (size_t i = 0; i < devs.size(); i++) {
+        if (i) sig += L"|";
+        sig += devs[i].id;
+    }
+    return sig;
+}
+
+static void DpCheckDeviceAutoSwitch(HWND h, bool forceCheck) {
+    if (!g_dpProfReady) return;
+    std::vector<DpBindDevice> devs = EnumConnectedBindDevices();
+    std::wstring curDevSig = DpConnectedDevicesSig(devs);
+    bool devChanged = (_wcsicmp(curDevSig.c_str(), g_lastBoundDevKey.c_str()) != 0);
+    if (devChanged) {
+        g_lastBoundDevKey = curDevSig;
+        g_dpManualOverrideDev.clear();
+    }
+    if (devs.empty()) return;
+    if (!devChanged && !forceCheck) return;
+    // 若同一物理连接组合下用户已手动切换到其他配置，绝不强行切回
+    if (!g_dpManualOverrideDev.empty() && _wcsicmp(g_dpManualOverrideDev.c_str(), curDevSig.c_str()) == 0) return;
+
+    // 第一轮：遍历所有当前已连接设备，按完整 device_id 精确匹配
+    int matchedId = -1;
+    for (size_t i = 0; i < devs.size(); i++) {
+        int id = DpFindProfileByBind(devs[i].id);
+        if (id > 0) { matchedId = id; break; }
+    }
+    // 第二轮（兜底）：若精确匹配未命中，按设备类别/型号前缀唯一匹配（如 cv10: 或 ar:VID_PID_）
+    if (matchedId <= 0) {
+        for (size_t i = 0; i < devs.size(); i++) {
+            std::wstring pfx = DpBindPrefix(devs[i].id);
+            int id = DpFindProfileByBindPrefixUnique(pfx);
+            if (id > 0) { matchedId = id; break; }
+        }
+    }
+    if (matchedId > 0 && matchedId != g_dpActiveProfId) {
+        DpSwitchProfile(h, matchedId, true, true);
+    }
+}
+
+// ---------------- 新建 / 重命名配置名称模态输入对话框 ----------------
+struct DpProfNameDlgState {
+    HWND edit = NULL;
+    std::wstring value;
+    bool ok = false, done = false;
+};
+static DpProfNameDlgState* g_dpProfNameDlg = NULL;
+
+static LRESULT CALLBACK DpProfNameDlgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == IDOK && g_dpProfNameDlg) {
+            wchar_t buf[96] = {0};
+            GetWindowTextW(g_dpProfNameDlg->edit, buf, 96);
+            std::wstring nm = DpTrimW(buf);
+            if (nm.empty()) {
+                MessageBoxW(h, L"配置名称不能为空。", L"提示", MB_OK | MB_ICONWARNING);
+                SetFocus(g_dpProfNameDlg->edit);
+                return 0;
+            }
+            g_dpProfNameDlg->value = nm;
+            g_dpProfNameDlg->ok = true;
+            g_dpProfNameDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL && g_dpProfNameDlg) {
+            g_dpProfNameDlg->ok = false;
+            g_dpProfNameDlg->done = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        if (g_dpProfNameDlg) { g_dpProfNameDlg->ok = false; g_dpProfNameDlg->done = true; }
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static bool DpPromptProfileName(HWND owner, const wchar_t* title, const wchar_t* prompt,
+                                const std::wstring& initVal, std::wstring* outName) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+        wc.lpfnWndProc = DpProfNameDlgProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.lpszClassName = L"HwVRDpProfNameDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    DpProfNameDlgState st;
+    g_dpProfNameDlg = &st;
+    const int W = S(360), H = S(156);
+    RECT pr = {0}; GetWindowRect(owner, &pr);
+    int x = pr.left + ((pr.right - pr.left) - W) / 2;
+    int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"HwVRDpProfNameDlg", title,
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                               x, y, W, H, owner, NULL, GetModuleHandleW(NULL), NULL);
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int cx, int cy, int cw, int ch, int id) -> HWND {
+        HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, cx, cy, cw, ch, dlg, (HMENU)(INT_PTR)id, NULL, NULL);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+        return c;
+    };
+    mk(L"STATIC", prompt, SS_LEFT, S(18), S(16), W - S(36), S(20), 0);
+    st.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initVal.c_str(),
+                              WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                              S(18), S(42), W - S(36), S(26), dlg, (HMENU)3401, NULL, NULL);
+    SendMessageW(st.edit, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
+    SendMessageW(st.edit, EM_SETLIMITTEXT, 48, 0);
+    mk(L"BUTTON", L"确定", BS_DEFPUSHBUTTON, W - S(202), S(82), S(86), S(28), IDOK);
+    mk(L"BUTTON", L"取消", BS_PUSHBUTTON,    W - S(106), S(82), S(86), S(28), IDCANCEL);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(st.edit);
+    SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    MSG msg;
+    while (!st.done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) { PostMessageW(dlg, WM_CLOSE, 0, 0); continue; }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) { PostMessageW(dlg, WM_COMMAND, IDOK, 0); continue; }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    g_dpProfNameDlg = NULL;
+    if (st.ok && outName) *outName = st.value;
+    return st.ok;
+}
+
+static void DpShowProfileBindMenu(HWND h) {
+    DpProfileMeta* active = DpFindProfileById(g_dpActiveProfId);
+    if (!active) return;
+    std::vector<DpBindDevice> devs = EnumConnectedBindDevices();
+    HMENU pm = CreatePopupMenu();
+    AppendMenuW(pm, MF_STRING | (active->bind.empty() ? MF_CHECKED : 0), 200, L"不绑定设备");
+
+    bool activeFoundOnline = false;
+    bool needSep = !devs.empty() || !active->bind.empty();
+    if (needSep) AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+
+    if (!devs.empty()) {
+        for (size_t i = 0; i < devs.size(); i++) {
+            bool isCur = (!active->bind.empty() && _wcsicmp(active->bind.c_str(), devs[i].id.c_str()) == 0);
+            if (isCur) activeFoundOnline = true;
+            std::wstring label = devs[i].label + L"（当前已连接）";
+            AppendMenuW(pm, MF_STRING | (isCur ? MF_CHECKED : 0), 201 + (UINT)i, label.c_str());
+        }
+    } else {
+        AppendMenuW(pm, MF_STRING | MF_GRAYED, 0, L"（未检测到已连接设备）");
+    }
+
+    if (!active->bind.empty() && !activeFoundOnline) {
+        std::wstring offLabel = DpProfileBindLabel(*active) + L"（未连接）";
+        AppendMenuW(pm, MF_STRING | MF_CHECKED | MF_GRAYED, 0, offLabel.c_str());
+    }
+
+    RECT br = {0};
+    HWND btn = GetDlgItem(h, IDC_DP_PROF_BIND);
+    if (btn) GetWindowRect(btn, &br);
+    int x = btn ? br.left : 0, y = btn ? br.bottom : 0;
+    if (!btn) { POINT pt; GetCursorPos(&pt); x = pt.x; y = pt.y; }
+    int cmd = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, x, y, 0, h, NULL);
+    DestroyMenu(pm);
+
+    if (cmd == 200) {
+        active->bind.clear();
+        active->bindName.clear();
+        DpSaveProfilesMeta();
+        DpRefreshProfileCombo(h);
+        SetMsg(Fmt(L"已取消配置「%ls」的设备绑定", active->name.c_str()));
+    } else if (cmd >= 201 && cmd < 201 + (int)devs.size()) {
+        const DpBindDevice& chosen = devs[cmd - 201];
+        // 同一具体设备最多绑定一个配置：清除其他配置上的相同 device_id
+        for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+            if (g_dpProfiles[i].id != active->id &&
+                _wcsicmp(g_dpProfiles[i].bind.c_str(), chosen.id.c_str()) == 0) {
+                g_dpProfiles[i].bind.clear();
+                g_dpProfiles[i].bindName.clear();
+            }
+        }
+        active->bind = chosen.id;
+        active->bindName = chosen.label;
+        DpSaveProfilesMeta();
+        DpRefreshProfileCombo(h);
+        g_dpManualOverrideDev.clear();
+        SetMsg(Fmt(L"已将配置「%ls」绑定到 %ls", active->name.c_str(), chosen.label.c_str()));
+    }
+}
+
 // ---------------- 卡片几何计算（随主窗口大小自适应） ----------------
 struct DpLayout {
+    RECT profBar;
     RECT monCard;
     RECT paramCard;
     RECT envCard;
@@ -532,16 +1218,67 @@ struct DpLayout {
 
 static DpLayout CalcDpLayout(int contentX, int contentW, int H) {
     DpLayout l;
-    const int topY = 70, gap = 10;
-    int monH = 104;
-    int paramH = 182;
-    int envY = topY + monH + gap + paramH + gap;
-    int envH = H - envY - 42;
-    if (envH < 212) envH = 212;
-    l.monCard   = { contentX, topY, contentX + contentW, topY + monH };
-    l.paramCard = { contentX, topY + monH + gap, contentX + contentW, topY + monH + gap + paramH };
-    l.envCard   = { contentX, envY, contentX + contentW, envY + envH };
+    const int profY = S(64), profH = S(34), gap = S(6);
+    int monY = profY + profH + gap;
+    int monH = S(94);
+    int paramY = monY + monH + gap;
+    int paramH = S(162);
+    int envY = paramY + paramH + gap;
+    int envH = H - envY - S(38);
+    if (envH < S(226)) envH = S(226);
+    l.profBar   = { contentX, profY,  contentX + contentW, profY + profH };
+    l.monCard   = { contentX, monY,   contentX + contentW, monY + monH };
+    l.paramCard = { contentX, paramY, contentX + contentW, paramY + paramH };
+    l.envCard   = { contentX, envY,   contentX + contentW, envY + envH };
     return l;
+}
+
+struct DpDragModOpt { const wchar_t* label; const wchar_t* val; const wchar_t* shortName; };
+static const DpDragModOpt kDpDragModOpts[] = {
+    { L"Ctrl + Alt（默认）", L"ctrl+alt",   L"Ctrl+Alt"   },
+    { L"Ctrl + Shift",       L"ctrl+shift", L"Ctrl+Shift" },
+    { L"Alt + Shift",        L"alt+shift",  L"Alt+Shift"  },
+    { L"Win + Alt",          L"win+alt",    L"Win+Alt"    },
+    { L"仅 Alt",             L"alt",        L"Alt"        },
+    { L"仅 Ctrl",            L"ctrl",       L"Ctrl"       },
+    { L"仅 Shift",           L"shift",      L"Shift"      },
+    { L"禁用",               L"none",       L""           },
+};
+static const int kDpDragModCount = (int)(sizeof(kDpDragModOpts) / sizeof(kDpDragModOpts[0]));
+
+static int DpDragModIndexFromIni() {
+    wchar_t buf[64] = {0};
+    GetPrivateProfileStringW(L"hotkeys", L"drag_mod", L"ctrl+alt", buf, 64, g_dpIni.c_str());
+    std::wstring lo = DpLowerW(DpTrimW(buf));
+    if (lo.empty()) return 0;
+    if (lo == L"none" || lo == L"off") return 7;
+    bool c = lo.find(L"ctrl")  != std::wstring::npos;
+    bool a = lo.find(L"alt")   != std::wstring::npos;
+    bool s = lo.find(L"shift") != std::wstring::npos;
+    bool w = lo.find(L"win")   != std::wstring::npos;
+    if (c && a && !s && !w) return 0;
+    if (c && s && !a && !w) return 1;
+    if (a && s && !c && !w) return 2;
+    if (w && a && !c && !s) return 3;
+    if (a && !c && !s && !w) return 4;
+    if (c && !a && !s && !w) return 5;
+    if (s && !c && !a && !w) return 6;
+    return 0;
+}
+
+static void DpSyncDragModControls(HWND h) {
+    int idx = DpDragModIndexFromIni();
+    HWND cb = GetDlgItem(h, IDC_DP_DRAGMOD);
+    if (cb) SendMessageW(cb, CB_SETCURSEL, idx, 0);
+    if (g_dpDragHint) {
+        if (idx == 7) {
+            SetWindowTextW(g_dpDragHint, L"鼠标修饰键拖拽已禁用；可用手柄握持键移动/缩放单屏与监控窗");
+        } else {
+            wchar_t hint[160];
+            swprintf(hint, 160, L"按住 %ls 或手柄握持键：移动/缩放单屏与监控窗", kDpDragModOpts[idx].shortName);
+            SetWindowTextW(g_dpDragHint, hint);
+        }
+    }
 }
 
 static HWND DpAddCtrl(HWND parent, const wchar_t* cls, const wchar_t* txt, DWORD st, int id, HFONT font) {
@@ -556,8 +1293,17 @@ static HWND DpAddCtrl(HWND parent, const wchar_t* cls, const wchar_t* txt, DWORD
 static void DpCreatePage(HWND parent) {
     EnsureFonts();
     g_dpIni = DpIniPath();
+    DpInitProfiles();
     g_dpLoading = true;
     g_dpCtrls.clear();
+
+    // 0) 顶部配置方案栏（新建 / 重命名 / 绑定设备 / 删除）
+    DpAddCtrl(parent, L"STATIC",   L"配置",       SS_LEFT,                        IDC_DP_PROF_LBL,   g_fontUi);
+    g_dpProfCombo = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_PROF_COMBO, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON",   L"+ 新建",     BS_PUSHBUTTON | BS_OWNERDRAW,   IDC_DP_PROF_ADD,   g_fontUi);
+    DpAddCtrl(parent, L"BUTTON",   L"重命名",     BS_PUSHBUTTON | BS_OWNERDRAW,   IDC_DP_PROF_REN,   g_fontUi);
+    DpAddCtrl(parent, L"BUTTON",   L"绑定设备 ▾", BS_PUSHBUTTON | BS_OWNERDRAW,   IDC_DP_PROF_BIND,  g_fontUi);
+    DpAddCtrl(parent, L"BUTTON",   L"删除",       BS_PUSHBUTTON | BS_OWNERDRAW,   IDC_DP_PROF_DEL,   g_fontUi);
 
     // 1) 投屏屏幕多选卡（支持勾选多屏 + 新建/移除虚拟屏）
     for (int i = 0; i < kDpMaxMonChecks; i++) {
@@ -603,115 +1349,172 @@ static void DpCreatePage(HWND parent) {
 
     DpAddCtrl(parent, L"STATIC", L"交互", SS_LEFT, IDC_DP_STATIC_BASE + 5, g_fontUi);
     HWND cbHand = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_HANDMODE, g_fontUi);
-    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"关闭");
     SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"6DoF 手柄");
     SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"3DoF 手柄 (CF20)");
-    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"头手交互 (头瞄+手势)");
+    SendMessageW(cbHand, CB_ADDSTRING, 0, (LPARAM)L"头手交互 (头瞄+手势·实验性)");
     DpAddCtrl(parent, L"BUTTON", L"手柄按键…",      BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_CTRLBIND, g_fontUi);
+    DpAddCtrl(parent, L"STATIC", L"鼠标拖拽修饰键", SS_LEFT, IDC_DP_STATIC_BASE + 6, g_fontUi);
+    HWND cbDrag = DpAddCtrl(parent, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_DP_DRAGMOD, g_fontUi);
+    for (int i = 0; i < kDpDragModCount; i++) {
+        SendMessageW(cbDrag, CB_ADDSTRING, 0, (LPARAM)kDpDragModOpts[i].label);
+    }
 
     HWND chkShow = DpAddCtrl(parent, L"BUTTON", L"显示桌面", BS_AUTOCHECKBOX, IDC_DP_SHOW, g_fontUi);
     HWND chkHud  = DpAddCtrl(parent, L"BUTTON", L"监控面板", BS_AUTOCHECKBOX, IDC_DP_HUD, g_fontUi);
     HWND chkNod  = DpAddCtrl(parent, L"BUTTON", L"快速点头重置定位", BS_AUTOCHECKBOX, IDC_DP_AUTOREZERO, g_fontUi);
+    DpAddCtrl(parent, L"BUTTON", L"空间自由鼠标指针（实验性）", BS_AUTOCHECKBOX, IDC_DP_SPATIAL_CUR, g_fontUi);
 
     DpAddCtrl(parent, L"BUTTON", L"定位重置",       BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_ZERO,   g_fontUi);
     DpAddCtrl(parent, L"BUTTON", L"自定义快捷键…",  BS_PUSHBUTTON | BS_OWNERDRAW, IDC_DP_HKEDIT, g_fontUi);
-    g_dpDragHint = DpAddCtrl(parent, L"STATIC", L"按住 Ctrl+Alt 或手柄握持键：移动单屏；摇杆推拉调距、左右缩放",
+    g_dpDragHint = DpAddCtrl(parent, L"STATIC", L"按住 Ctrl+Alt 或手柄握持键：移动/缩放单屏与监控窗",
                              SS_LEFT | SS_ENDELLIPSIS, IDC_DP_STATIC_BASE + 9, g_fontSub);
 
     // 初值加载
-    SendMessageW(chkShow, BM_SETCHECK, DpFloat(L"display", L"opacity", 1.0) > 0.01 ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(chkHud,  BM_SETCHECK, DpInt(L"hud", L"panel", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(chkNod,  BM_SETCHECK, DpInt(L"imu", L"auto_rezero", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
-    DpFillBgCombo(parent);
-    DpPushGlassesToOuterEdge();
-    DpRefreshMonitorChecks(parent);
-    SendMessageW(cbS3d,    CB_SETCURSEL, DpInt(L"s3d", L"mode", 0), 0);
-    SendMessageW(cbFollow, CB_SETCURSEL, DpInt(L"mode", L"follow", 1) ? 0 : 1, 0);
-    {
-        int hm = DpInt(L"mode", L"hand_mode", 0);
-        int sel = 0;
-        if (hm == 1) sel = 1;       // 6DoF 手柄
-        else if (hm == 3) sel = 2;  // 3DoF 手柄 (CF20)
-        else if (hm == 2) sel = 3;  // 头手交互
-        SendMessageW(cbHand, CB_SETCURSEL, sel, 0);
-    }
-    DpRefreshValueLabels(parent);
-    g_dpLoading = false;
+    DpRefreshProfileCombo(parent);
+    DpReloadAllControls(parent);
     DpBeginRestoreVirtualDisplays();
+}
+
+static void DpReloadAllControls(HWND h) {
+    g_dpLoading = true;
+    WritePrivateProfileStringW(NULL, NULL, NULL, g_dpIni.c_str());
+
+    for (int i = 0; i < kDpSliderCount; i++) {
+        const DpSliderDef& d = kDpSliders[i];
+        HWND tb = GetDlgItem(h, IDC_DP_SL_BASE + i);
+        if (!tb) continue;
+        double v = DpFloat(d.sec, d.key, d.def * d.iniMul) / d.iniMul;
+        if (v < d.lo) v = d.lo;
+        if (v > d.hi) v = d.hi;
+        SendMessageW(tb, TBM_SETPOS, TRUE, (int)((v - d.lo) * d.div + 0.5));
+    }
+    DpRefreshValueLabels(h);
+
+    SendDlgItemMessageW(h, IDC_DP_SHOW,        BM_SETCHECK, DpFloat(L"display", L"opacity", 1.0) > 0.01 ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(h, IDC_DP_HUD,         BM_SETCHECK, DpInt(L"hud", L"panel", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(h, IDC_DP_AUTOREZERO,  BM_SETCHECK, DpInt(L"imu", L"auto_rezero", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(h, IDC_DP_SPATIAL_CUR, BM_SETCHECK, DpInt(L"display", L"spatial_cursor", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
+    DpSyncDragModControls(h);
+
+    DpFillBgCombo(h);
+    DpPushGlassesToOuterEdge();
+    DpRefreshMonitorChecks(h);
+
+    SendDlgItemMessageW(h, IDC_DP_S3D,    CB_SETCURSEL, DpInt(L"s3d", L"mode", 0), 0);
+    SendDlgItemMessageW(h, IDC_DP_FOLLOW, CB_SETCURSEL, DpInt(L"mode", L"follow", 1) ? 0 : 1, 0);
+    {
+        int hm = DpInt(L"mode", L"hand_mode", 1);
+        int sel = 0;                // 6DoF 手柄（自动切换）
+        if (hm == 3) sel = 1;       // 3DoF 手柄 (CF20)
+        else if (hm == 2) sel = 2;  // 头手交互（实验性）
+        SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_SETCURSEL, sel, 0);
+    }
+    DpRefreshProfileCombo(h);
+    g_dpLoading = false;
+    DpRefreshFollowSliders(h);
+    DpSyncHandModeButtons(h);
 }
 
 static void DpLayoutPage(HWND h, int contentX, int contentW, int H) {
     DpLayout l = CalcDpLayout(contentX, contentW, H);
-    const int inP = 16;
+    const int inP = S(16);
+
+    // 0) 顶部配置方案栏
+    {
+        int px = l.profBar.left + S(12);
+        int py = l.profBar.top + S(4);
+        int innerW = (l.profBar.right - l.profBar.left) - S(24);
+        const int lblW = S(36), addW = S(72), renW = S(68), bindW = S(104), delW = S(56), gap = S(6);
+        int comboW = innerW - lblW - addW - renW - bindW - delW - gap * 5;
+        if (comboW < S(120)) comboW = S(120);
+        SetWindowPos(GetDlgItem(h, IDC_DP_PROF_LBL), NULL, px, py + S(4), lblW, S(20), SWP_NOZORDER);
+        px += lblW + gap;
+        SetWindowPos(g_dpProfCombo, NULL, px, py + S(1), comboW, S(260), SWP_NOZORDER);
+        px += comboW + gap;
+        SetWindowPos(GetDlgItem(h, IDC_DP_PROF_ADD),  NULL, px, py, addW,  S(26), SWP_NOZORDER); px += addW + gap;
+        SetWindowPos(GetDlgItem(h, IDC_DP_PROF_REN),  NULL, px, py, renW,  S(26), SWP_NOZORDER); px += renW + gap;
+        SetWindowPos(GetDlgItem(h, IDC_DP_PROF_BIND), NULL, px, py, bindW, S(26), SWP_NOZORDER); px += bindW + gap;
+        SetWindowPos(GetDlgItem(h, IDC_DP_PROF_DEL),  NULL, px, py, delW,  S(26), SWP_NOZORDER);
+    }
 
     // 1) 投屏屏幕多选卡（2x2 网格 + 右上角：显示设置 / + 新建虚拟屏 / 移除虚拟屏 / 刷新）
-    int refW = 64, delW = 98, addW = 114, winW = 84, btnGap = 6;
+    int refW = S(64), delW = S(98), addW = S(114), winW = S(84), btnGap = S(6);
     int rxBtn = l.monCard.right - inP - refW;
-    SetWindowPos(GetDlgItem(h, IDC_DP_MONREF), NULL, rxBtn, l.monCard.top + 6, refW, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_MONREF), NULL, rxBtn, l.monCard.top + S(6), refW, S(26), SWP_NOZORDER);
     rxBtn -= (delW + btnGap);
-    SetWindowPos(GetDlgItem(h, IDC_DP_VD_DEL), NULL, rxBtn, l.monCard.top + 6, delW, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_VD_DEL), NULL, rxBtn, l.monCard.top + S(6), delW, S(26), SWP_NOZORDER);
     rxBtn -= (addW + btnGap);
-    SetWindowPos(GetDlgItem(h, IDC_DP_VD_ADD), NULL, rxBtn, l.monCard.top + 6, addW, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_VD_ADD), NULL, rxBtn, l.monCard.top + S(6), addW, S(26), SWP_NOZORDER);
     rxBtn -= (winW + btnGap);
-    SetWindowPos(GetDlgItem(h, IDC_DP_WIN_DISP), NULL, rxBtn, l.monCard.top + 6, winW, 26, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_WIN_DISP), NULL, rxBtn, l.monCard.top + S(6), winW, S(26), SWP_NOZORDER);
 
-    int monColW = (contentW - inP * 2 - 12) / 2;
+    int monColW = (contentW - inP * 2 - S(12)) / 2;
     for (int i = 0; i < kDpMaxMonChecks; i++) {
         if (!g_dpMonChecks[i]) continue;
-        int rx = l.monCard.left + inP + (i % 2) * (monColW + 12);
-        int ry = l.monCard.top + 42 + (i / 2) * 26;
-        SetWindowPos(g_dpMonChecks[i], NULL, rx, ry, monColW, 24, SWP_NOZORDER);
+        int rx = l.monCard.left + inP + (i % 2) * (monColW + S(12));
+        int ry = l.monCard.top + S(40) + (i / 2) * S(26);
+        SetWindowPos(g_dpMonChecks[i], NULL, rx, ry, monColW, S(24), SWP_NOZORDER);
     }
     if (g_dpMonEmptyLbl) {
-        SetWindowPos(g_dpMonEmptyLbl, NULL, l.monCard.left + inP, l.monCard.top + 48, contentW - inP * 2, 22, SWP_NOZORDER);
+        SetWindowPos(g_dpMonEmptyLbl, NULL, l.monCard.left + inP, l.monCard.top + S(46), contentW - inP * 2, S(22), SWP_NOZORDER);
     }
 
     // 2) 画面与空间参数（2列 x 3行滑条）
-    int colW = (contentW - inP * 2 - 24) / 2;
+    int colW = (contentW - inP * 2 - S(24)) / 2;
     for (int i = 0; i < 6; i++) {
         int col = i % 2, row = i / 2;
-        int sx = l.paramCard.left + inP + col * (colW + 24);
-        int sy = l.paramCard.top + 42 + row * 44;
-        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, sy, colW - 60, 18, SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - 60, sy, 60, 18, SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, sy + 18, colW, 24, SWP_NOZORDER);
+        int sx = l.paramCard.left + inP + col * (colW + S(24));
+        int sy = l.paramCard.top + S(36) + row * S(40);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, sy, colW - S(60), S(18), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - S(60), sy, S(60), S(18), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, sy + S(18), colW, S(20), SWP_NOZORDER);
     }
 
     // 3) 环境、3D 与交互
     int ex = l.envCard.left + inP;
-    int ey = l.envCard.top + 42;
-    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 1), NULL, ex, ey + 4, 38, 20, SWP_NOZORDER);
-    SetWindowPos(g_dpBgCombo,                           NULL, ex + 42, ey, 196, 260, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_BGPICK),          NULL, ex + 246, ey - 1, 114, 26, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_SHOW),            NULL, ex + 372, ey + 2, 96, 22, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_HUD),             NULL, ex + 476, ey + 2, 96, 22, SWP_NOZORDER);
+    int innerEnvW = contentW - inP * 2;
+    int ey = l.envCard.top + S(34);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 1), NULL, ex, ey + S(4), S(38), S(20), SWP_NOZORDER);
+    SetWindowPos(g_dpBgCombo,                           NULL, ex + S(42), ey, S(196), S(260), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_BGPICK),          NULL, ex + S(246), ey - S(1), S(114), S(26), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_SHOW),            NULL, ex + S(372), ey + S(2), S(96), S(22), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HUD),             NULL, ex + S(476), ey + S(2), S(96), S(22), SWP_NOZORDER);
 
-    int r2y = ey + 30;
-    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 2), NULL, ex, r2y + 4, 38, 20, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_S3D),             NULL, ex + 42, r2y, 196, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 3), NULL, ex + 248, r2y + 4, 38, 20, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_FOLLOW),          NULL, ex + 290, r2y, 166, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_AUTOREZERO),      NULL, ex + 468, r2y + 2, 160, 22, SWP_NOZORDER);
+    int r2y = ey + S(28);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 2), NULL, ex, r2y + S(4), S(38), S(20), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_S3D),             NULL, ex + S(42), r2y, S(196), S(200), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 3), NULL, ex + S(248), r2y + S(4), S(38), S(20), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_FOLLOW),          NULL, ex + S(290), r2y, S(166), S(200), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_AUTOREZERO),      NULL, ex + S(468), r2y + S(2), S(160), S(22), SWP_NOZORDER);
 
-    int r2by = r2y + 30;
-    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 5), NULL, ex, r2by + 4, 38, 20, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_HANDMODE),        NULL, ex + 42, r2by, 196, 200, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_CTRLBIND),        NULL, ex + 246, r2by - 1, 114, 26, SWP_NOZORDER);
+    int r2by = r2y + S(28);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 5), NULL, ex, r2by + S(4), S(38), S(20), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HANDMODE),        NULL, ex + S(42), r2by, S(196), S(200), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_CTRLBIND),        NULL, ex + S(244), r2by - S(1), S(98), S(26), SWP_NOZORDER);
+    int dragLblX = ex + S(350);
+    int dragCbX  = dragLblX + S(104);
+    int dragCbW  = innerEnvW - S(454);
+    if (dragCbW < S(150)) dragCbW = S(150);
+    SetWindowPos(GetDlgItem(h, IDC_DP_STATIC_BASE + 6), NULL, dragLblX, r2by + S(4), S(100), S(20), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_DRAGMOD),         NULL, dragCbX,  r2by,        dragCbW, S(240), SWP_NOZORDER);
 
-    int r3y = r2by + 30;
+    int r2cy = r2by + S(28);
+    SetWindowPos(GetDlgItem(h, IDC_DP_SPATIAL_CUR),     NULL, ex, r2cy + S(1), S(320), S(22), SWP_NOZORDER);
+
+    int r3y = r2cy + S(26);
     for (int i = 6; i <= 7; i++) {
         int col = i - 6;
-        int sx = ex + col * (colW + 24);
-        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, r3y, colW - 56, 18, SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - 56, r3y, 56, 18, SWP_NOZORDER);
-        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, r3y + 16, colW, 22, SWP_NOZORDER);
+        int sx = ex + col * (colW + S(24));
+        SetWindowPos(GetDlgItem(h, IDC_DP_SLLBL_BASE + i), NULL, sx, r3y, colW - S(56), S(16), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_VAL_BASE + i),   NULL, sx + colW - S(56), r3y, S(56), S(16), SWP_NOZORDER);
+        SetWindowPos(GetDlgItem(h, IDC_DP_SL_BASE + i),    NULL, sx, r3y + S(16), colW, S(20), SWP_NOZORDER);
     }
 
-    int r4y = l.envCard.bottom - 36;
-    SetWindowPos(GetDlgItem(h, IDC_DP_ZERO),   NULL, ex,       r4y, 102, 30, SWP_NOZORDER);
-    SetWindowPos(GetDlgItem(h, IDC_DP_HKEDIT), NULL, ex + 112, r4y, 142, 30, SWP_NOZORDER);
+    int r4y = l.envCard.bottom - S(34);
+    SetWindowPos(GetDlgItem(h, IDC_DP_ZERO),   NULL, ex,          r4y, S(102), S(28), SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(h, IDC_DP_HKEDIT), NULL, ex + S(112), r4y, S(142), S(28), SWP_NOZORDER);
     if (g_dpDragHint) {
-        SetWindowPos(g_dpDragHint, NULL, ex + 264, r4y + 6, contentW - inP * 2 - 264, 20, SWP_NOZORDER);
+        SetWindowPos(g_dpDragHint, NULL, ex + S(264), r4y + S(5), innerEnvW - S(264), S(20), SWP_NOZORDER);
     }
 }
 
@@ -719,17 +1522,16 @@ static void DpSyncHandModeButtons(HWND h) {
     if (!g_dpPageVisible) return;
     int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
     HWND hBind = GetDlgItem(h, IDC_DP_CTRLBIND);
-    if (hBind) ShowWindow(hBind, (sel == 1 || sel == 2) ? SW_SHOW : SW_HIDE);
+    if (hBind) ShowWindow(hBind, (sel == 0 || sel == 1) ? SW_SHOW : SW_HIDE);
 }
 
 static void DpSyncHandModeSelection(HWND h) {
     HWND cb = GetDlgItem(h, IDC_DP_HANDMODE);
     if (!cb || SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0)) return;
-    int hm = DpInt(L"mode", L"hand_mode", 0);
+    int hm = DpInt(L"mode", L"hand_mode", 1);
     int want = 0;
-    if (hm == 1) want = 1;
-    else if (hm == 3) want = 2;
-    else if (hm == 2) want = 3;
+    if (hm == 3) want = 1;
+    else if (hm == 2) want = 2;
     if ((int)SendMessageW(cb, CB_GETCURSEL, 0, 0) != want) {
         g_dpLoading = true;
         SendMessageW(cb, CB_SETCURSEL, want, 0);
@@ -757,6 +1559,14 @@ static void DpShowPage(HWND h, bool show) {
 
 static void DpPaintPage(HDC dc, int contentX, int contentW, int H) {
     DpLayout l = CalcDpLayout(contentX, contentW, H);
+    {
+        HBRUSH br = CreateSolidBrush(ThCard());
+        HPEN pen = CreatePen(PS_SOLID, 1, ThBorder());
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        RoundRect(dc, l.profBar.left, l.profBar.top, l.profBar.right, l.profBar.bottom, S(10), S(10));
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(br); DeleteObject(pen);
+    }
     DrawCard(dc, l.monCard.left,   l.monCard.top,   l.monCard.right - l.monCard.left,   l.monCard.bottom - l.monCard.top,   L"投屏屏幕（勾选即显示，支持多屏）");
     DrawCard(dc, l.paramCard.left, l.paramCard.top, l.paramCard.right - l.paramCard.left, l.paramCard.bottom - l.paramCard.top, L"画面与空间参数");
     DrawCard(dc, l.envCard.left,   l.envCard.top,   l.envCard.right - l.envCard.left,   l.envCard.bottom - l.envCard.top,   L"环境、3D 与交互控制");
@@ -776,18 +1586,113 @@ static bool DpHandleCommand(HWND h, WPARAM w) {
         return true;
     }
     switch (id) {
+    case IDC_DP_PROF_COMBO:
+        if (HIWORD(w) == CBN_SELCHANGE && g_dpProfCombo) {
+            int sel = (int)SendMessageW(g_dpProfCombo, CB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < (int)g_dpProfiles.size()) {
+                int targetId = g_dpProfiles[sel].id;
+                if (targetId != g_dpActiveProfId) {
+                    g_dpManualOverrideDev = DpConnectedDevicesSig(EnumConnectedBindDevices());
+                    DpSwitchProfile(h, targetId, false, true);
+                }
+            }
+        }
+        return true;
+    case IDC_DP_PROF_ADD: {
+        wchar_t defName[48];
+        swprintf(defName, 48, L"配置 %d", g_dpProfNextId);
+        std::wstring newName;
+        if (!DpPromptProfileName(h, L"新建桌面配置", L"请输入新配置名称（以当前配置为蓝本创建）：", defName, &newName))
+            return true;
+        // 先落盘当前活动配置，并以当前配置内容作为新配置蓝本
+        DpSyncActiveProfileSnapshot();
+        int newId = g_dpProfNextId++;
+        std::wstring curStripped;
+        DpReadTextFileW(DpProfileFilePath(g_dpActiveProfId), &curStripped);
+        DpWriteTextFileAtomicUtf16(DpProfileFilePath(newId), curStripped);
+        DpProfileMeta pm;
+        pm.id = newId;
+        pm.name = newName;
+        pm.bind = L"";
+        g_dpProfiles.push_back(pm);
+        DpSaveProfilesMeta();
+        g_dpManualOverrideDev = DpConnectedDevicesSig(EnumConnectedBindDevices());
+        DpSwitchProfile(h, newId, false, false);
+        SetMsg(Fmt(L"已新建并切换到桌面配置：%ls", newName.c_str()));
+        return true;
+    }
+    case IDC_DP_PROF_REN: {
+        DpProfileMeta* cur = DpFindProfileById(g_dpActiveProfId);
+        if (!cur) return true;
+        std::wstring newName;
+        if (!DpPromptProfileName(h, L"重命名桌面配置", L"请输入新的配置名称：", cur->name, &newName))
+            return true;
+        cur->name = newName;
+        DpSaveProfilesMeta();
+        DpRefreshProfileCombo(h);
+        SetMsg(Fmt(L"已将当前配置重命名为：%ls", newName.c_str()));
+        return true;
+    }
+    case IDC_DP_PROF_BIND:
+        DpShowProfileBindMenu(h);
+        return true;
+    case IDC_DP_PROF_DEL: {
+        if (g_dpProfiles.size() <= 1) {
+            MessageBoxW(h, L"至少需要保留 1 个配置方案，无法删除当前唯一的配置。", L"无法删除", MB_OK | MB_ICONINFORMATION);
+            return true;
+        }
+        DpProfileMeta* cur = DpFindProfileById(g_dpActiveProfId);
+        if (!cur) return true;
+        std::wstring oldName = cur->name;
+        int delId = cur->id;
+        std::wstring q = Fmt(L"确定删除桌面配置「%ls」吗？此操作不可撤销。", oldName.c_str());
+        if (MessageBoxW(h, q.c_str(), L"删除配置", MB_YESNO | MB_ICONQUESTION) != IDYES) return true;
+        DeleteFileW(DpProfileFilePath(delId).c_str());
+        for (size_t i = 0; i < g_dpProfiles.size(); i++) {
+            if (g_dpProfiles[i].id == delId) { g_dpProfiles.erase(g_dpProfiles.begin() + i); break; }
+        }
+        int nextId = g_dpProfiles[0].id;
+        DpSaveProfilesMeta();
+        g_dpManualOverrideDev = DpConnectedDevicesSig(EnumConnectedBindDevices());
+        DpSwitchProfile(h, nextId, false, false);
+        DpProfileMeta* nextP = DpFindProfileById(nextId);
+        SetMsg(Fmt(L"已删除配置「%ls」，已切换到：%ls", oldName.c_str(), nextP ? nextP->name.c_str() : L""));
+        return true;
+    }
     case IDC_DP_SHOW:
         DpSetFloat(L"display", L"opacity",
                    SendDlgItemMessageW(h, IDC_DP_SHOW, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1.0 : 0.0);
+        DpSyncActiveProfileSnapshot();
         return true;
     case IDC_DP_AUTOREZERO:
         DpSetInt(L"imu", L"auto_rezero",
                  SendDlgItemMessageW(h, IDC_DP_AUTOREZERO, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+        DpSyncActiveProfileSnapshot();
         return true;
     case IDC_DP_HUD: {
         int on = SendDlgItemMessageW(h, IDC_DP_HUD, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
         DpSetInt(L"hud", L"panel", on);
         DpSetInt(L"hud", L"keys", on);
+        DpSyncActiveProfileSnapshot();
+        return true;
+    }
+    case IDC_DP_SPATIAL_CUR: {
+        int on = SendDlgItemMessageW(h, IDC_DP_SPATIAL_CUR, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
+        DpSetInt(L"display", L"spatial_cursor", on);
+        DpSyncActiveProfileSnapshot();
+        SetMsg(on ? L"已开启：空间自由鼠标指针（移出屏幕边缘可在 3D 空间跨屏及拖拽监控窗）"
+                  : L"已关闭：空间自由鼠标指针");
+        return true;
+    }
+    case IDC_DP_DRAGMOD: {
+        if (HIWORD(w) == CBN_SELCHANGE) {
+            int sel = (int)SendDlgItemMessageW(h, IDC_DP_DRAGMOD, CB_GETCURSEL, 0, 0);
+            if (sel < 0 || sel >= kDpDragModCount) sel = 0;
+            WritePrivateProfileStringW(L"hotkeys", L"drag_mod", kDpDragModOpts[sel].val, g_dpIni.c_str());
+            DpSyncActiveProfileSnapshot();
+            DpSyncDragModControls(h);
+            SetMsg(Fmt(L"鼠标拖拽/缩放修饰键已设为：%ls（已实时生效）", kDpDragModOpts[sel].label));
+        }
         return true;
     }
     case IDC_DP_BG: {
@@ -818,14 +1723,17 @@ static bool DpHandleCommand(HWND h, WPARAM w) {
                 WritePrivateProfileStringW(L"background", L"panorama", list[i].c_str(), g_dpIni.c_str());
             }
         }
+        DpSyncActiveProfileSnapshot();
         return true;
     }
     case IDC_DP_BGPICK:
         DpShowBgImportMenu(h);
         return true;
     case IDC_DP_S3D:
-        if (HIWORD(w) == CBN_SELCHANGE)
+        if (HIWORD(w) == CBN_SELCHANGE) {
             DpSetInt(L"s3d", L"mode", (int)SendDlgItemMessageW(h, IDC_DP_S3D, CB_GETCURSEL, 0, 0));
+            DpSyncActiveProfileSnapshot();
+        }
         return true;
     case IDC_DP_MONREF:
         DpPushGlassesToOuterEdge();
@@ -874,22 +1782,24 @@ static bool DpHandleCommand(HWND h, WPARAM w) {
         if (HIWORD(w) == CBN_SELCHANGE) {
             DpSetInt(L"mode", L"follow", (int)SendDlgItemMessageW(h, IDC_DP_FOLLOW, CB_GETCURSEL, 0, 0) == 0 ? 1 : 0);
             DpRefreshFollowSliders(h);
+            DpSyncActiveProfileSnapshot();
         }
         return true;
     case IDC_DP_HANDMODE:
         if (HIWORD(w) == CBN_SELCHANGE) {
             int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
-            if (sel < 0 || sel > 3) sel = 0;
-            static const int kComboToHm[4] = { 0, 1, 3, 2 };
-            static const wchar_t* nm[4] = { L"关闭", L"6DoF 手柄", L"3DoF 手柄 (CF20)", L"头手交互 (头瞄+手势)" };
+            if (sel < 0 || sel > 2) sel = 0;
+            static const int kComboToHm[3] = { 1, 3, 2 };
+            static const wchar_t* nm[3] = { L"6DoF 手柄", L"3DoF 手柄 (CF20)", L"头手交互 (头瞄+手势·实验性)" };
             DpSetInt(L"mode", L"hand_mode", kComboToHm[sel]);
             DpSyncHandModeButtons(h);
+            DpSyncActiveProfileSnapshot();
             SetMsg(Fmt(L"交互模式：%ls", nm[sel]));
         }
         return true;
     case IDC_DP_CTRLBIND: {
         int sel = (int)SendDlgItemMessageW(h, IDC_DP_HANDMODE, CB_GETCURSEL, 0, 0);
-        if (sel == 2) DpShowCf20BindDialog(h);
+        if (sel == 1) DpShowCf20BindDialog(h);
         else          DpShowCtrlBindDialog(h);
         return true;
     }
@@ -898,6 +1808,7 @@ static bool DpHandleCommand(HWND h, WPARAM w) {
         return true;
     case IDC_DP_HKEDIT:
         OpenHotkeyEditor(h);
+        DpSyncDragModControls(h);
         return true;
     case IDC_DP_ZERO:
         WritePrivateProfileStringW(L"debug", L"cmd", L"rezero", g_dpIni.c_str());
@@ -935,13 +1846,15 @@ static std::vector<DpDevModeInfo> DpEnumAllAttachedModes() {
         info.dev = dd.DeviceName;
         info.dm = dm;
         info.isPrimary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
-        info.isGlasses = ((dm.dmPelsWidth == 3200 && dm.dmPelsHeight == 1600) || (dm.dmPelsWidth == 1600 && dm.dmPelsHeight == 3200));
+        info.isGlasses = ((dm.dmPelsWidth == 3200 && dm.dmPelsHeight == 1600) || (dm.dmPelsWidth == 1600 && dm.dmPelsHeight == 3200)) ||
+                         (dm.dmPelsWidth == 3840 && (dm.dmPelsHeight == 1080 || dm.dmPelsHeight == 1200) && arglasses::IsConnected());
         if (!info.isGlasses) {
             DISPLAY_DEVICEW md; ZeroMemory(&md, sizeof(md)); md.cb = sizeof(md);
             if (EnumDisplayDevicesW(dd.DeviceName, 0, &md, 0)) {
                 std::wstring ms = std::wstring(md.DeviceString) + L" " + md.DeviceID;
                 for (size_t k = 0; k < ms.size(); k++) ms[k] = (wchar_t)towupper(ms[k]);
-                if (ms.find(L"HUAWEI") != std::wstring::npos || ms.find(L"HWV") != std::wstring::npos || ms.find(L"AV03") != std::wstring::npos)
+                if (ms.find(L"HUAWEI") != std::wstring::npos || ms.find(L"HWV") != std::wstring::npos ||
+                    ms.find(L"AV03") != std::wstring::npos || arglasses::IsArMonitorId(ms))
                     info.isGlasses = true;
             }
         }
@@ -1126,6 +2039,7 @@ static void DpSaveVirtualMemory() {
         wchar_t key[32]; swprintf(key, 32, L"v%d", (int)i);
         WritePrivateProfileStringW(L"virtual_memory", key, NULL, g_dpIni.c_str());
     }
+    DpSyncActiveProfileSnapshot();
 }
 
 static void DpShutdownVirtualDisplays() {
@@ -1240,7 +2154,7 @@ static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH) {
     if (st.h < 480 || st.h > 4320) st.h = 1080;
     g_dpAddDlg = &st;
 
-    int W = 340, H = 200;
+    int W = S(340), H = S(200);
     RECT orRect; GetWindowRect(owner, &orRect);
     int x = orRect.left + ((orRect.right - orRect.left) - W) / 2;
     int y = orRect.top + ((orRect.bottom - orRect.top) - H) / 2;
@@ -1252,8 +2166,8 @@ static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH) {
         SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
         return c;
     };
-    mk(L"STATIC", L"常用预设：", SS_LEFT, 18, 20, 74, 20, 0);
-    st.cbPreset = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 16, 214, 220, 3001);
+    mk(L"STATIC", L"常用预设：", SS_LEFT, S(18), S(20), S(74), S(20), 0);
+    st.cbPreset = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, S(96), S(16), S(214), S(220), 3001);
     SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"1920 × 1080 (1080p 16:9)");
     SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"2560 × 1440 (2K 16:9)");
     SendMessageW(st.cbPreset, CB_ADDSTRING, 0, (LPARAM)L"2560 × 1600 (2K 16:10)");
@@ -1270,14 +2184,14 @@ static bool DpShowAddVirtualDialog(HWND owner, int* outW, int* outH) {
     else if (st.w == 1080 && st.h == 1920) initSel = 5;
     SendMessageW(st.cbPreset, CB_SETCURSEL, initSel, 0);
 
-    mk(L"STATIC", L"自定义：", SS_LEFT, 18, 58, 74, 20, 0);
+    mk(L"STATIC", L"自定义：", SS_LEFT, S(18), S(58), S(74), S(20), 0);
     wchar_t bw[16], bh[16]; swprintf(bw, 16, L"%d", st.w); swprintf(bh, 16, L"%d", st.h);
-    st.edW = mk(L"EDIT", bw, WS_BORDER | ES_NUMBER | ES_CENTER, 96, 54, 88, 24, 3002);
-    mk(L"STATIC", L"×", SS_CENTER, 188, 58, 20, 20, 0);
-    st.edH = mk(L"EDIT", bh, WS_BORDER | ES_NUMBER | ES_CENTER, 212, 54, 88, 24, 3003);
-    mk(L"STATIC", L"注：若虚拟驱动不支持该自定义尺寸，将自动匹配最接近分辨率。", SS_LEFT, 18, 88, 294, 30, 0);
-    mk(L"BUTTON", L"确定创建", BS_DEFPUSHBUTTON, 118, 126, 100, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    226, 126, 88,  28, IDCANCEL);
+    st.edW = mk(L"EDIT", bw, WS_BORDER | ES_NUMBER | ES_CENTER, S(96), S(54), S(88), S(24), 3002);
+    mk(L"STATIC", L"×", SS_CENTER, S(188), S(58), S(20), S(20), 0);
+    st.edH = mk(L"EDIT", bh, WS_BORDER | ES_NUMBER | ES_CENTER, S(212), S(54), S(88), S(24), 3003);
+    mk(L"STATIC", L"注：若虚拟驱动不支持该自定义尺寸，将自动匹配最接近分辨率。", SS_LEFT, S(18), S(88), S(294), S(30), 0);
+    mk(L"BUTTON", L"确定创建", BS_DEFPUSHBUTTON, S(118), S(126), S(100), S(28), IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    S(226), S(126), S(88),  S(28), IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1385,7 +2299,7 @@ static void DpShowRemoveVirtualDialog(HWND owner) {
     }
     g_dpDelDlg = &st;
 
-    int W = 380, H = 138 + (int)st.items.size() * 28;
+    int W = S(380), H = S(138 + (int)st.items.size() * 28);
     RECT orRect; GetWindowRect(owner, &orRect);
     int x = orRect.left + ((orRect.right - orRect.left) - W) / 2;
     int y = orRect.top + ((orRect.bottom - orRect.top) - H) / 2;
@@ -1396,15 +2310,15 @@ static void DpShowRemoveVirtualDialog(HWND owner) {
         SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
         return c;
     };
-    mk(L"STATIC", L"请勾选要移除的虚拟显示器，再点击「确认移除」：", SS_LEFT, 18, 16, 340, 20, 0);
+    mk(L"STATIC", L"请勾选要移除的虚拟显示器，再点击「确认移除」：", SS_LEFT, S(18), S(16), S(340), S(20), 0);
     for (size_t i = 0; i < st.items.size(); i++) {
-        HWND chk = mk(L"BUTTON", st.items[i].label.c_str(), BS_AUTOCHECKBOX, 22, 44 + (int)i * 28, 336, 22, 3200 + (int)i);
+        HWND chk = mk(L"BUTTON", st.items[i].label.c_str(), BS_AUTOCHECKBOX, S(22), S(44 + (int)i * 28), S(336), S(22), 3200 + (int)i);
         st.checks.push_back(chk);
     }
-    int by = 56 + (int)st.items.size() * 28;
-    mk(L"BUTTON", L"全选",     BS_PUSHBUTTON,    18,  by, 78,  28, 3101);
-    mk(L"BUTTON", L"确认移除", BS_DEFPUSHBUTTON, 162, by, 100, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    270, by, 88,  28, IDCANCEL);
+    int by = S(56 + (int)st.items.size() * 28);
+    mk(L"BUTTON", L"全选",     BS_PUSHBUTTON,    S(18),  by, S(78),  S(28), 3101);
+    mk(L"BUTTON", L"确认移除", BS_DEFPUSHBUTTON, S(162), by, S(100), S(28), IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    S(270), by, S(88),  S(28), IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1623,7 +2537,7 @@ static void DpShowCtrlBindDialog(HWND owner) {
         reg = true;
     }
     RECT pr = {0}; GetWindowRect(owner, &pr);
-    const int W = 440, H = 352;
+    const int W = S(440), H = S(352);
     int x = pr.left + ((pr.right - pr.left) - W) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
 
@@ -1638,7 +2552,7 @@ static void DpShowCtrlBindDialog(HWND owner) {
         return c;
     };
 
-    st.chkGrip = mk(L"BUTTON", L"握持键 (Grip) = Ctrl+Alt（射线直接拖屏 + 摇杆调单屏距/大小）", BS_AUTOCHECKBOX, 18, 16, W - 36, 22, 3210);
+    st.chkGrip = mk(L"BUTTON", L"握持键 (Grip) = Ctrl+Alt（射线直接拖屏 + 摇杆调单屏距/大小）", BS_AUTOCHECKBOX, S(18), S(16), W - S(36), S(22), 3210);
     SendMessageW(st.chkGrip, BM_SETCHECK, DpInt(L"ctrl_bind", L"grip_mod", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
 
     const wchar_t* rowLabels[6] = {
@@ -1665,19 +2579,19 @@ static void DpShowCtrlBindDialog(HWND owner) {
     };
 
     for (int i = 0; i < 6; i++) {
-        int ry = 52 + i * 34;
-        mk(L"STATIC", rowLabels[i], SS_LEFT, 18, ry + 4, 178, 20, 0);
-        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 202, ry, 210, 260, 3220 + i);
+        int ry = S(52 + i * 34);
+        mk(L"STATIC", rowLabels[i], SS_LEFT, S(18), ry + S(4), S(178), S(20), 0);
+        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, S(202), ry, S(210), S(260), 3220 + i);
         for (int a = 0; a < 10; a++) SendMessageW(st.cb[i], CB_ADDSTRING, 0, (LPARAM)actNames[a]);
         int cur = DpInt(L"ctrl_bind", keys[i], defs[i]);
         if (cur < 0 || cur > 9) cur = defs[i];
         SendMessageW(st.cb[i], CB_SETCURSEL, cur, 0);
     }
 
-    int by = H - 72;
-    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 98, 28, 3201);
-    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 228, by, 88, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    324, by, 88, 28, IDCANCEL);
+    int by = H - S(72);
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    S(18),  by, S(98), S(28), 3201);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, S(228), by, S(88), S(28), IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    S(324), by, S(88), S(28), IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1690,7 +2604,10 @@ static void DpShowCtrlBindDialog(HWND owner) {
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
     g_dpCbDlg = NULL;
-    if (st.ok) SetMsg(L"已保存 6DoF 手柄按键映射（已热重载生效）");
+    if (st.ok) {
+        DpSyncActiveProfileSnapshot();
+        SetMsg(L"已保存 6DoF 手柄按键映射（已热重载生效）");
+    }
 }
 
 // ---------------- 3DoF 手柄 (CF20) 自定义按键对话框 ----------------
@@ -1749,7 +2666,7 @@ static void DpShowCf20BindDialog(HWND owner) {
         reg = true;
     }
     RECT pr = {0}; GetWindowRect(owner, &pr);
-    const int W = 440, H = 318;
+    const int W = S(440), H = S(318);
     int x = pr.left + ((pr.right - pr.left) - W) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
 
@@ -1788,19 +2705,19 @@ static void DpShowCf20BindDialog(HWND owner) {
     };
 
     for (int i = 0; i < 6; i++) {
-        int ry = 18 + i * 34;
-        mk(L"STATIC", rowLabels[i], SS_LEFT, 18, ry + 4, 184, 20, 0);
-        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 206, ry, 206, 260, 3260 + i);
+        int ry = S(18 + i * 34);
+        mk(L"STATIC", rowLabels[i], SS_LEFT, S(18), ry + S(4), S(184), S(20), 0);
+        st.cb[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, S(206), ry, S(206), S(260), 3260 + i);
         for (int a = 0; a < 10; a++) SendMessageW(st.cb[i], CB_ADDSTRING, 0, (LPARAM)actNames[a]);
         int cur = DpInt(L"cf20_bind", keys[i], defs[i]);
         if (cur < 0 || cur > 9) cur = defs[i];
         SendMessageW(st.cb[i], CB_SETCURSEL, cur, 0);
     }
 
-    int by = H - 72;
-    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    18,  by, 98, 28, 3251);
-    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, 228, by, 88, 28, IDOK);
-    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    324, by, 88, 28, IDCANCEL);
+    int by = H - S(72);
+    mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON,    S(18),  by, S(98), S(28), 3251);
+    mk(L"BUTTON", L"确定",     BS_DEFPUSHBUTTON, S(228), by, S(88), S(28), IDOK);
+    mk(L"BUTTON", L"取消",     BS_PUSHBUTTON,    S(324), by, S(88), S(28), IDCANCEL);
 
     EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1813,7 +2730,10 @@ static void DpShowCf20BindDialog(HWND owner) {
     EnableWindow(owner, TRUE);
     SetForegroundWindow(owner);
     g_dpCfBindDlg = NULL;
-    if (st.ok) SetMsg(L"已保存 3DoF 手柄按键映射（已热重载生效）");
+    if (st.ok) {
+        DpSyncActiveProfileSnapshot();
+        SetMsg(L"已保存 3DoF 手柄按键映射（已热重载生效）");
+    }
 }
 
 // ---------------- 3DoF 手柄 (CF20) 蓝牙配对 / 目标 MAC 绑定对话框 ----------------
@@ -1898,6 +2818,7 @@ static LRESULT CALLBACK DpCf20PairProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             wchar_t mac[64] = {0};
             GetWindowTextW(g_dpCfDlg->editMac, mac, 64);
             WritePrivateProfileStringW(L"cf20", L"target_mac", mac, g_dpIni.c_str());
+            DpSyncGlobalCf20FromActiveIni();
             SetMsg(mac[0] ? Fmt(L"已绑定 3DoF 手柄 MAC：%ls（桌面模式将自动直连）", mac)
                           : L"已清除 3DoF 手柄 MAC 绑定（恢复自动发现）");
             g_dpCfDlg->done = true;
@@ -1907,6 +2828,7 @@ static LRESULT CALLBACK DpCf20PairProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id == 3304) { // 清除绑定
             SetWindowTextW(g_dpCfDlg->editMac, L"");
             WritePrivateProfileStringW(L"cf20", L"target_mac", L"", g_dpIni.c_str());
+            DpSyncGlobalCf20FromActiveIni();
             if (g_dpCfDlg->lblStatus)
                 SetWindowTextW(g_dpCfDlg->lblStatus, L"已清除目标 MAC，恢复自动发现 CF20 广播。");
             return 0;
@@ -1939,7 +2861,7 @@ static void DpShowCf20PairDialog(HWND owner) {
         reg = true;
     }
     RECT pr = {0}; GetWindowRect(owner, &pr);
-    const int W = 480, H = 370;
+    const int W = S(480), H = S(370);
     int x = pr.left + ((pr.right - pr.left) - W) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - H) / 2;
 
@@ -1955,29 +2877,29 @@ static void DpShowCf20PairDialog(HWND owner) {
         return c;
     };
 
-    mk(L"STATIC", L"Windows 蓝牙设置无法直接识别 CF20 时，可在此扫描 BLE 广播并绑定 MAC 直连：", SS_LEFT, 16, 12, W - 32, 32, 0);
+    mk(L"STATIC", L"Windows 蓝牙设置无法直接识别 CF20 时，可在此扫描 BLE 广播并绑定 MAC 直连：", SS_LEFT, S(16), S(12), W - S(32), S(32), 0);
     st.list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                               WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                              16, 48, W - 32, 164, dlg, (HMENU)3302, NULL, NULL);
+                              S(16), S(48), W - S(32), S(164), dlg, (HMENU)3302, NULL, NULL);
     SendMessageW(st.list, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
-    mk(L"STATIC", L"目标 MAC：", SS_LEFT, 16, 224, 72, 20, 0);
+    mk(L"STATIC", L"目标 MAC：", SS_LEFT, S(16), S(224), S(72), S(20), 0);
     st.editMac = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                 90, 220, 180, 24, dlg, (HMENU)3305, NULL, NULL);
+                                 S(90), S(220), S(180), S(24), dlg, (HMENU)3305, NULL, NULL);
     SendMessageW(st.editMac, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
     wchar_t curMac[64] = {0};
     GetPrivateProfileStringW(L"cf20", L"target_mac", L"", curMac, 64, g_dpIni.c_str());
     SetWindowTextW(st.editMac, curMac);
-    mk(L"BUTTON", L"清除绑定", BS_PUSHBUTTON, 276, 219, 92, 26, 3304);
-    mk(L"BUTTON", L"扫描蓝牙", BS_PUSHBUTTON, 374, 219, 92, 26, 3301);
+    mk(L"BUTTON", L"清除绑定", BS_PUSHBUTTON, S(276), S(219), S(92), S(26), 3304);
+    mk(L"BUTTON", L"扫描蓝牙", BS_PUSHBUTTON, S(374), S(219), S(92), S(26), 3301);
 
     st.lblStatus = mk(L"STATIC", L"提示：先启动桌面模式并按住手柄电源/Home 键唤醒，再点击「扫描蓝牙」。",
-                      SS_LEFT, 16, 254, W - 32, 32, 0);
+                      SS_LEFT, S(16), S(254), W - S(32), S(32), 0);
     SendMessageW(st.lblStatus, WM_SETFONT, (WPARAM)g_fontSub, TRUE);
 
-    int by = H - 72;
-    mk(L"BUTTON", L"绑定并连接", BS_DEFPUSHBUTTON, 248, by, 118, 28, 3303);
-    mk(L"BUTTON", L"关闭",       BS_PUSHBUTTON,    374, by, 92,  28, IDCANCEL);
+    int by = H - S(72);
+    mk(L"BUTTON", L"绑定并连接", BS_DEFPUSHBUTTON, S(248), by, S(118), S(28), 3303);
+    mk(L"BUTTON", L"关闭",       BS_PUSHBUTTON,    S(374), by, S(92),  S(28), IDCANCEL);
 
     // 打开时自动触发一次扫描
     WritePrivateProfileStringW(L"debug", L"cmd", L"cf20_scan", g_dpIni.c_str());

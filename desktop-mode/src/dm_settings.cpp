@@ -276,6 +276,7 @@ void DmSettingsDefault(DmSettings* s) {
     s->opacity = 1.0f;
     s->tiltDeg = 0.0f;
     s->keepLevel = 1;
+    s->spatialCursor = 0;
     s->fovBaseDeg = 50.0f;
     s->screenAspect = 0.0f;        // 0 = 自动跟随当前采集屏幕的真实分辨率宽高比
     s->ipdMm = 40.0f;
@@ -353,7 +354,7 @@ void DmSettingsDefault(DmSettings* s) {
     // [imu]
     s->imuEnabled = 0;
     s->dofMode = 0;              // 0 = 自动 6DoF（兼容回退 3DoF），1 = 仅 3DoF
-    s->handMode = 0;             // 0 = 关闭，1 = 手柄射线 (6DoF / CF20)，2 = 头手交互 (头瞄+手势)
+    s->handMode = 1;             // 1 = 手柄射线自动 (6DoF / CF20)，2 = 头手交互(实验)，3 = CF20 专用
     s->ctrlGripMod = 1;
     s->ctrlTrigger    = 7;       // 鼠标左键
     s->ctrlStickClick = 1;       // 3D 合成轮转
@@ -382,6 +383,9 @@ void DmSettingsDefault(DmSettings* s) {
     s->hudKeys = 1;
     s->hudFontPx = 42;        // 字号（HUD 与提示条统一，1.5 倍后）
     s->hudDistance = 1.4f;
+    s->hudPanX = 0.0f;
+    s->hudPanY = 0.0f;
+    s->hudScale = 1.0f;
 
     // [advanced]
     s->srgb = 0;
@@ -470,9 +474,16 @@ void DmSettingsClamp(DmSettings* s) {
     if (s->lensZoom > 5.0f) s->lensZoom = 5.0f;
     if (s->lensD < 0.001f) s->lensD = 0.01807f;
     if (s->dofMode < 0 || s->dofMode > 1) s->dofMode = 0;
-    if (s->handMode < 0 || s->handMode > 3) s->handMode = 0;
+    if (s->handMode < 1 || s->handMode > 3) s->handMode = 1;
     if (s->lastBgMode < 0 || s->lastBgMode > 2) s->lastBgMode = 1;
     if (s->lastVenvMode < 0 || s->lastVenvMode > 3) s->lastVenvMode = 1;
+    s->spatialCursor = (s->spatialCursor != 0) ? 1 : 0;
+    if (s->hudPanX < -5.0f) s->hudPanX = -5.0f;
+    if (s->hudPanX >  5.0f) s->hudPanX =  5.0f;
+    if (s->hudPanY < -3.0f) s->hudPanY = -3.0f;
+    if (s->hudPanY >  3.0f) s->hudPanY =  3.0f;
+    if (s->hudScale < 0.45f) s->hudScale = 0.45f;
+    if (s->hudScale > 2.50f) s->hudScale = 2.50f;
 }
 
 // ---------------- 载入 ----------------
@@ -506,6 +517,7 @@ bool DmSettingsLoad(DmSettings* s) {
     s->opacity = DmReadFloat(L"display", L"opacity", s->opacity, ini);
     s->tiltDeg = DmReadFloat(L"display", L"tilt", s->tiltDeg, ini);
     s->keepLevel = DmReadInt(L"display", L"keep_level", s->keepLevel, ini);
+    s->spatialCursor = DmReadInt(L"display", L"spatial_cursor", s->spatialCursor, ini);
     s->fovBaseDeg = DmReadFloat(L"display", L"fov_base", s->fovBaseDeg, ini);
     s->screenAspect = DmReadFloat(L"display", L"aspect", s->screenAspect, ini);
     // 旧版（v1）默认写了 aspect=1.0（强制正方形），升级到 v2 自动切回 0（按实际屏幕分辨率比例）
@@ -628,6 +640,9 @@ bool DmSettingsLoad(DmSettings* s) {
     s->hudKeys = DmReadInt(L"hud", L"keys", s->hudKeys, ini);
     s->hudFontPx = DmReadInt(L"hud", L"font", s->hudFontPx, ini);
     s->hudDistance = DmReadFloat(L"hud", L"distance", s->hudDistance, ini);
+    s->hudPanX = DmReadFloat(L"hud", L"pan_x", s->hudPanX, ini);
+    s->hudPanY = DmReadFloat(L"hud", L"pan_y", s->hudPanY, ini);
+    s->hudScale = DmReadFloat(L"hud", L"scale", s->hudScale, ini);
 
     // [advanced]
     s->srgb = DmReadInt(L"advanced", L"srgb", s->srgb, ini);
@@ -703,6 +718,7 @@ bool DmSettingsSave(const DmSettings* s) {
     DmWriteFloat(L"display", L"opacity", s->opacity, ini);
     DmWriteFloat(L"display", L"tilt", s->tiltDeg, ini);
     DmWriteInt(L"display", L"keep_level", s->keepLevel, ini);
+    DmWriteInt(L"display", L"spatial_cursor", s->spatialCursor, ini);
     DmWriteFloat(L"display", L"fov_base", s->fovBaseDeg, ini);
     DmWriteFloat(L"display", L"aspect", s->screenAspect, ini);
     DmWriteFloat(L"display", L"ipd", s->ipdMm, ini);
@@ -815,6 +831,9 @@ bool DmSettingsSave(const DmSettings* s) {
     DmWriteInt(L"hud", L"keys", s->hudKeys, ini);
     DmWriteInt(L"hud", L"font", s->hudFontPx, ini);
     DmWriteFloat(L"hud", L"distance", s->hudDistance, ini);
+    DmWriteFloat(L"hud", L"pan_x", s->hudPanX, ini);
+    DmWriteFloat(L"hud", L"pan_y", s->hudPanY, ini);
+    DmWriteFloat(L"hud", L"scale", s->hudScale, ini);
 
     DmWriteInt(L"advanced", L"srgb", s->srgb, ini);
     DmWriteInt(L"advanced", L"cap_fps", s->capFpsLimit, ini);
@@ -837,6 +856,19 @@ bool DmSettingsSave(const DmSettings* s) {
 
     for (int i = 0; i < DM_A_COUNT; i++)
         DmWriteStr(L"hotkeys", g_actions[i].key, DmHotkeyToString(s->hk[i]), ini);
+    {
+        std::wstring dm;
+        if (s->dragMods == 0) {
+            dm = L"none";
+        } else {
+            auto addTok = [&](const wchar_t* tok) { if (!dm.empty()) dm += L"+"; dm += tok; };
+            if (s->dragMods & DMK_CTRL)  addTok(L"ctrl");
+            if (s->dragMods & DMK_WIN)   addTok(L"win");
+            if (s->dragMods & DMK_ALT)   addTok(L"alt");
+            if (s->dragMods & DMK_SHIFT) addTok(L"shift");
+        }
+        DmWriteStr(L"hotkeys", L"drag_mod", dm, ini);
+    }
 
     return true;
 }

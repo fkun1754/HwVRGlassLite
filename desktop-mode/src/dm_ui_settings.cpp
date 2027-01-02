@@ -39,14 +39,15 @@ static void BuildFields(DmSettings* s) {
     F(L"每眼半视角 X (tan)", &s->fovTanX, 0.2f, 3.0f);
     F(L"每眼半视角 Y (tan)", &s->fovTanY, 0.2f, 3.0f);
     B(L"跟随头部（关=悬停）", &s->followMode);
-    I(L"头手交互 0关/1手柄/2头瞄+手势", &s->handMode, 0, 2);
+    I(L"交互 1手柄(自动)/2头手(实验)/3CF20", &s->handMode, 1, 3);
+    B(L"空间光标(实验)", &s->spatialCursor);
     F(L"死区 deadzone (°)", &s->deadZoneDeg, 0.0f, 40.0f);
     F(L"滞回 hold (°)", &s->holdDeg, 0.0f, 20.0f);
     F(L"平滑 tau (s)", &s->tau, 0.05f, 3.0f);
     F(L"最大角速度 (°/s)", &s->maxFollowDegPerSec, 10.0f, 720.0f);
     F(L"俯仰跟随系数", &s->pitchFollow, 0.0f, 1.0f);
     I(L"背景模式 0全景/1天空/2纯黑/3透视", &s->bgMode, 0, 3);
-    I(L"虚拟环境 0渐变/1天空/2全景", &s->venvMode, 0, 2);
+    I(L"虚拟环境 0渐变/1星空/2全景/3明亮露台", &s->venvMode, 0, 3);
     F(L"背景亮度", &s->bgBrightness, 0.2f, 2.0f);
     B(L"透视左右镜像 pt_mirror", &s->passthroughMirror);
     F(L"透视会聚距离 pt_dist(mm)", &s->passthroughDistMm, 400.0f, 4000.0f);
@@ -256,7 +257,7 @@ void DmUiToggleSettings(DmSettings* st, void (*applyCb)(void)) {
         wc.hbrBackground = NULL;
         RegisterClassExW(&wc);
         BuildFields(g_st);
-        g_wnd = CreateWindowExW(0, L"DmSettingsWnd", L"华为 VR 桌面模式 · 配置",
+        g_wnd = CreateWindowExW(0, L"DmSettingsWnd", L"XGlassDesktop 桌面模式 · 配置",
                                 WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
                                 120, 40, 1060, 900, NULL, NULL, wc.hInstance, NULL);
     }

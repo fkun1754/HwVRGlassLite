@@ -1,5 +1,5 @@
 // ============================================================================
-//  HwVRGlassLite —— 华为 VR Glass 轻量客户端（替代原版 HwPCVRAssistant）
+//  XGlassDesktop —— VR / AR 头显轻量客户端（支持 CV10 6DoF/3DoF 与多品牌 AR 眼镜）
 //
 //  功能：
 //    1. 设备状态：6DOF 设备 / 头显显示 / 驱动注册 / SteamVR 运行 / 当前模式
@@ -22,6 +22,7 @@
 #include <tlhelp32.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdarg>
@@ -30,10 +31,11 @@
 #include "sha256.h"
 #include "ctrl_telemetry.h"
 #include "cf20_autopair.h"
+#include "ar_glasses_hid.h"
 
 // ---------------------------------------------------------------- 常量
-static const wchar_t* kAppName    = L"HwVRGlassLite";
-static const wchar_t* kTitle      = L"华为 VR Glass 客户端 (Lite) v1.6.5";
+static const wchar_t* kAppName    = L"XGlassDesktop";
+static const wchar_t* kTitle      = L"XGlassDesktop VR / AR 头显客户端 v1.6.5";
 static const wchar_t* kOriginalSha=
     L"A4D70633ACB659C4A404533E9EA178457F06176AE08F47B4ADB6FDEAED5B3D07"; // 原厂 driver_huaweiVR.dll
 static const wchar_t* kProxyName  = L"driver_huaweiVR.dll";
@@ -264,9 +266,10 @@ static void RegisterDriver(bool unregister, std::wstring& msg) {
     const std::wstring steamvr = SteamVRDir();
     const bool hasVr = FileExists(steamvr + L"\\bin\\win64\\vrmonitor.exe");
     if (!unregister) {
-        // 先记住官方助手目录，再覆盖注册表与清理 openvrpaths.vrpath，避免切回原厂时丢失路径
+        // 先记住官方助手目录，再覆盖注册表与清理 openvrpaths.vrpath（含旧 HwVRGlassLite/HWlite 残留路径）
         std::wstring off = OfficialDir();
         if (!off.empty()) SaveOfficialDir(off);
+        RemoveForeignDriverRegs(BaseDir());
     }
     std::wstring r;
     bool done = false;
@@ -274,8 +277,7 @@ static void RegisterDriver(bool unregister, std::wstring& msg) {
         if (unregister) {
             done = VrPathRegRun(steamvr, drv, L"removedriver", r);
         } else {
-            RemoveForeignDriverRegs(BaseDir());                      // 先清掉官方/冲突登记，避免排在前面顶掉我们
-            VrPathRegRun(steamvr, drv, L"removedriver", r);          // 再删掉旧的，避免重复登记
+            VrPathRegRun(steamvr, drv, L"removedriver", r);          // 先删掉旧的，避免重复登记
             done = VrPathRegRun(steamvr, drv, L"adddriver", r);
         }
     }
@@ -452,18 +454,21 @@ static std::wstring ClientIni();
 static std::wstring PathCamIni();
 static bool HvFindGlassesDisplay(std::wstring* devOut = NULL, int* wOut = NULL, int* hOut = NULL);
 static bool HvEnsureGlassesDisplay(std::wstring& outLog);
+static bool HvIsArGlassesActive(arglasses::DeviceInfo* outInfo = NULL);
+static bool HvIsRayNeoActive();
+static std::wstring HvArDeviceNameW();
 static int GetAmdVrMode() {
     int v = GetPrivateProfileIntW(L"general", L"amd_vr_mode", 0, ClientIni().c_str());
     return (v == 1) ? 1 : 0;
 }
-static void SyncAmdVrModeToCamIni(int mode) {
-    std::wstring p = PathCamIni();
+static void WriteAmdVrModeToCamIniFile(const std::wstring& p, int mode) {
     std::string text;
     if (FILE* f = _wfopen(p.c_str(), L"rb")) {
         char buf[4096]; size_t n;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
         fclose(f);
     }
+    bool hasPatchSec = (text.find("[patch]") != std::string::npos);
     std::string out; size_t i = 0; bool done = false;
     while (i <= text.size()) {
         size_t e = text.find('\n', i);
@@ -479,13 +484,41 @@ static void SyncAmdVrModeToCamIni(int mode) {
         out += '\n'; i = e + 1;
     }
     if (!done) {
-        if (!out.empty() && out.back() != '\n') out += "\n";
+        if (!hasPatchSec) {
+            if (!out.empty() && out.back() != '\n') out += "\n";
+            out += "[patch]\n";
+        } else if (!out.empty() && out.back() != '\n') {
+            out += "\n";
+        }
         out += "amd_vr_mode=" + std::to_string(mode ? 1 : 0) + "\n";
     }
     if (FILE* o = _wfopen(p.c_str(), L"wb")) {
         fwrite(out.data(), 1, out.size(), o);
         fclose(o);
     }
+}
+static bool EnsureCamPatchIni() {
+    std::wstring dst = PathCamIni();
+    std::string cur;
+    if (FILE* f = _wfopen(dst.c_str(), L"rb")) {
+        char buf[4096]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) cur.append(buf, n);
+        fclose(f);
+    }
+    if (cur.find("cam_proj_sx=") != std::string::npos || cur.find("cam_bouguet=") != std::string::npos) {
+        return true;
+    }
+    std::wstring src = PathCamIniSrc();
+    if (!FileExists(src)) return false;
+    bool keepAmd1 = (cur.find("amd_vr_mode=1") != std::string::npos);
+    SHCreateDirectoryExW(NULL, DriverDir().c_str(), NULL);
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) return false;
+    WriteAmdVrModeToCamIniFile(dst, keepAmd1 ? 1 : GetAmdVrMode());
+    return true;
+}
+static void SyncAmdVrModeToCamIni(int mode) {
+    if (!EnsureCamPatchIni()) return;
+    WriteAmdVrModeToCamIniFile(PathCamIni(), mode ? 1 : 0);
 }
 static void SaveAmdVrMode(int mode) {
     int v = (mode == 1) ? 1 : 0;
@@ -496,6 +529,19 @@ static void SaveAmdVrMode(int mode) {
 }
 static bool SetSteamVrDirectMode(bool enable, std::wstring& note);
 static void ApplyGpuVrMode(bool ensureDisplayForExtended, std::wstring& note) {
+    arglasses::DeviceInfo arInfo{};
+    if (HvIsArGlassesActive(&arInfo)) {
+        // 多品牌 AR 眼镜为扩展模式（IsDisplayOnDesktop == true），即使在 NVIDIA 显卡上也必须禁用直连模式，避免 SteamVR 报错 (-202)
+        RegWriteStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"DirectMode", L"false");
+        std::wstring dmNote;
+        SetSteamVrDirectMode(false, dmNote);
+        if (ensureDisplayForExtended) {
+            arglasses::Ensure3DDisplay(5500);
+        }
+        std::wstring arName = (arInfo.displayNameW && arInfo.displayNameW[0]) ? std::wstring(arInfo.displayNameW) : L"AR 眼镜";
+        note = arName + L" 3DoF 模式（扩展模式 3840×1080）" + (dmNote.empty() ? L"" : (L" — " + dmNote));
+        return;
+    }
     int amdMode = GetAmdVrMode();
     wchar_t ab[8]; swprintf(ab, 8, L"%d", amdMode);
     RegWriteStr(HKEY_CURRENT_USER, L"SOFTWARE\\HuaweiPCVRAssistant", L"AmdVrMode", ab);
@@ -570,6 +616,7 @@ static bool OpenXrLaunchNonElevated(const std::wstring& exe, const std::wstring&
                                     const std::wstring& workDir, bool hidden);
 static bool StartSteamVr(std::wstring& report) {
     EnsureOfficialDriverExtracted(nullptr);
+    EnsureCamPatchIni();
     if (!FileExists(DriverDir() + L"\\driver_huaweiVR_real.dll")) {
         report = L"当前不是补丁模式：请用官方助手启动，或到「设备与驱动」切换到补丁模式后再启动。";
         return false;
@@ -583,6 +630,14 @@ static bool StartSteamVr(std::wstring& report) {
     std::wstring oxrJson;
     bool oxrRestored = false;
     bool oxrOk = OpenXrRestoreSteamVrRuntimeEx(&oxrJson, &oxrRestored);
+
+    // 若当前为多品牌 AR 眼镜，启动 SteamVR 前自动确保进入 3840x1080 3D SBS 模式并关闭 SteamVR 直连模式
+    bool rayneoActive = HvIsArGlassesActive(NULL);
+    if (rayneoActive) {
+        arglasses::Ensure3DDisplay(5500);
+        std::wstring rnDmNote;
+        SetSteamVrDirectMode(false, rnDmNote);
+    }
 
     // 跨机自愈：每次启动前同步当前用户注册表 + 确认驱动已登记（解决管理员安装与普通用户配置错位、先装本软件后装 SteamVR、以及安全模式静默拦截）
     {
@@ -603,7 +658,7 @@ static bool StartSteamVr(std::wstring& report) {
 
     std::wstring gpuNote;
     ApplyGpuVrMode(true, gpuNote);
-    if (!OpenXrLaunchNonElevated(exe, L"", svDir, false)) {
+    if ((INT_PTR)ShellExecuteW(NULL, L"open", exe.c_str(), L"", svDir.c_str(), SW_SHOWNORMAL) <= 32) {
         report = L"启动 SteamVR 失败";
         return false;
     }
@@ -614,9 +669,12 @@ static bool StartSteamVr(std::wstring& report) {
     else if (!oxrOk && !oxrJson.empty()) extra += L"（恢复 SteamVR OpenXR 运行时失败，请以管理员身份运行）";
     if (!safeNote.empty()) extra += L"（" + safeNote + L"）";
     if (!hasVc) extra += L"  [警告：系统缺少 VC++ 2015-2022 x64 运行库，3DoF 姿态可能无法加载]";
-    report = (HasNvidiaDriver()
-        ? L"已请求启动 SteamVR（约 20 秒后就绪）"
-        : (L"已请求启动 SteamVR — " + gpuNote)) + extra;
+    report = (rayneoActive
+        ? (L"已请求启动 SteamVR — " + gpuNote)
+        : (HasNvidiaDriver()
+            ? L"已请求启动 SteamVR（约 20 秒后就绪）"
+            : (L"已请求启动 SteamVR — " + gpuNote))) + extra +
+        L"；SteamVR 将以管理员身份启动（确保头显内可正常操作窗口；如同时使用 Quest 助手/串流工具，请同样以管理员身份运行即可正常启动）。";
     return true;
 }
 
@@ -668,7 +726,7 @@ static bool EnsureDriverUnlocked(std::wstring& msg, bool& restartSteam) {
     if (!SteamHoldsDriver()) return true;
     int r = MessageBoxW(NULL,
         L"切换驱动需要先完全退出 Steam（它正占用驱动 DLL）。\n\n现在自动退出 Steam 并继续切换吗？",
-        L"HwVRGlassLite", MB_YESNO | MB_ICONQUESTION);
+        L"XGlassDesktop", MB_YESNO | MB_ICONQUESTION);
     if (r != IDYES) { msg = L"已取消：请完全退出 Steam 后再切换。"; return false; }
     std::vector<DWORD> pids = FindProcs(L"steam.exe");
     for (size_t i = 0; i < pids.size(); i++) {
@@ -693,7 +751,7 @@ static bool EnsureSteamVrClosed(std::wstring& msg, std::wstring& report) {
     if (!SteamVrRunning()) return true;
     int r = MessageBoxW(NULL,
         L"切换驱动需要先关闭 SteamVR。\n\n现在自动关闭 SteamVR 并继续切换吗？",
-        L"HwVRGlassLite", MB_YESNO | MB_ICONQUESTION);
+        L"XGlassDesktop", MB_YESNO | MB_ICONQUESTION);
     if (r != IDYES) { msg = L"已取消：请先关闭 SteamVR 再切换。"; return false; }
     KillSteamVr(report);
     Sleep(1500);
@@ -772,8 +830,26 @@ static bool DirHostsHuaweiVrDriver(const std::wstring& dir) {
     for (size_t i = 0; i < s.size(); ++i) s[i] = (char)tolower((unsigned char)s[i]);
     return s.find("\"huaweivr\"") != std::string::npos;
 }
-// 判断某一行是不是"非本程序"的驱动登记（nolo / 官方华为助手 / Steam 6DoF Driver / 任意 huaweiVR 驱动）
+// 判断某一行是不是旧客户端（HwVRGlassLite / HWlite）的残留驱动登记
+static bool IsLegacyClientDriverLine(const std::wstring& line) {
+    std::wstring dir = ExtractQuotedPathFromVrLine(line);
+    if (dir.empty()) return false;
+    std::wstring norm;
+    norm.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); i++) {
+        wchar_t c = (wchar_t)towlower(dir[i]);
+        norm.push_back(c == L'/' ? L'\\' : c);
+    }
+    while (!norm.empty() && norm.back() == L'\\') norm.pop_back();
+    const std::wstring suf1 = L"\\hwvrglasslite\\steamvrdriver\\huaweivr";
+    const std::wstring suf2 = L"\\hwlite\\steamvrdriver\\huaweivr";
+    if (norm.size() >= suf1.size() && norm.compare(norm.size() - suf1.size(), suf1.size(), suf1) == 0) return true;
+    if (norm.size() >= suf2.size() && norm.compare(norm.size() - suf2.size(), suf2.size(), suf2) == 0) return true;
+    return false;
+}
+// 判断某一行是不是"非本程序"的驱动登记（nolo / 官方华为助手 / Steam 6DoF Driver / 任意 huaweiVR 驱动 / 旧版残留路径）
 static bool IsForeignDriverLine(const std::wstring& line) {
+    if (IsLegacyClientDriverLine(line)) return true;
     std::wstring l;
     for (size_t i = 0; i < line.size(); i++) l += (wchar_t)towlower(line[i]);
     if (l.find(L"huaweivr") != std::wstring::npos
@@ -788,6 +864,68 @@ static bool IsForeignDriverLine(const std::wstring& line) {
     std::wstring dir = ExtractQuotedPathFromVrLine(line);
     if (!dir.empty() && DirHostsHuaweiVrDriver(dir)) return true;
     return false;
+}
+static int RemoveLegacyClientDriverRegs(const std::wstring& keepDir) {
+    std::wstring w = ReadOpenVrPathsText();
+    if (w.empty()) return 0;
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    while (start <= w.size()) {
+        size_t e = w.find(L'\n', start);
+        lines.push_back(w.substr(start, (e == std::wstring::npos ? w.size() : e) - start));
+        if (e == std::wstring::npos) break;
+        start = e + 1;
+    }
+    std::wstring keepDrv = keepDir + L"\\steamvrdriver\\huaweivr";
+    std::wstring keepNorm;
+    for (size_t k = 0; k < keepDrv.size(); k++) {
+        wchar_t c = (wchar_t)towlower(keepDrv[k]);
+        keepNorm.push_back(c == L'/' ? L'\\' : c);
+    }
+    while (!keepNorm.empty() && keepNorm.back() == L'\\') keepNorm.pop_back();
+    std::vector<std::wstring> keep;
+    int removed = 0;
+    for (size_t i = 0; i < lines.size(); i++) {
+        const std::wstring& L = lines[i];
+        std::wstring dir = ExtractQuotedPathFromVrLine(L);
+        std::wstring norm;
+        for (size_t k = 0; k < dir.size(); k++) {
+            wchar_t c = (wchar_t)towlower(dir[k]);
+            norm.push_back(c == L'/' ? L'\\' : c);
+        }
+        while (!norm.empty() && norm.back() == L'\\') norm.pop_back();
+        if (!norm.empty() && norm != keepNorm && IsLegacyClientDriverLine(L)) {
+            removed++;
+            continue;
+        }
+        keep.push_back(L);
+    }
+    if (!removed) return 0;
+    size_t a = std::wstring::npos, b = std::wstring::npos;
+    for (size_t i = 0; i < keep.size(); i++) {
+        if (a == std::wstring::npos && keep[i].find(L"\"external_drivers\"") != std::wstring::npos) a = i;
+        if (a != std::wstring::npos && keep[i].find(L']') != std::wstring::npos) { b = i; break; }
+    }
+    if (a != std::wstring::npos && b != std::wstring::npos) {
+        std::vector<size_t> elems;
+        for (size_t i = a + 1; i < b; i++)
+            if (keep[i].find(L'"') != std::wstring::npos) elems.push_back(i);
+        for (size_t k = 0; k < elems.size(); k++) {
+            std::wstring& s = keep[elems[k]];
+            while (!s.empty() && (s.back() == L',' || s.back() == L'\r')) s.pop_back();
+            if (k + 1 < elems.size()) s += L',';
+        }
+    }
+    std::wstring outw;
+    for (size_t i = 0; i < keep.size(); i++) { outw += keep[i]; if (i + 1 < keep.size()) outw += L'\n'; }
+    FILE* o = _wfopen(OpenVrPaths().c_str(), L"wb");
+    if (!o) return 0;
+    int u8 = WideCharToMultiByte(CP_UTF8, 0, outw.c_str(), (int)outw.size(), NULL, 0, NULL, NULL);
+    std::string o8(u8, 0);
+    WideCharToMultiByte(CP_UTF8, 0, outw.c_str(), (int)outw.size(), &o8[0], u8, NULL, NULL);
+    fwrite(o8.data(), 1, o8.size(), o);
+    fclose(o);
+    return removed;
 }
 static int RemoveForeignDriverRegs(const std::wstring& keepDir) {
     std::wstring w = ReadOpenVrPathsText();
@@ -960,7 +1098,7 @@ static std::wstring FindOfficialDriverSourceDir(std::wstring* sourceLabel = null
     if (!off.empty()) {
         std::wstring d = off + L"\\steamVRDriver\\huaweiVR";
         if (FileExists(d + L"\\bin\\win64\\driver_huaweiVR.dll")) {
-            if (sourceLabel) *sourceLabel = L"华为官方助手";
+            if (sourceLabel) *sourceLabel = L"原厂 PC 助手";
             return d;
         }
     }
@@ -1004,7 +1142,7 @@ static bool EnsureOfficialDriverExtracted(std::wstring* noteOut) {
     std::wstring srcLabel;
     std::wstring srcRoot = FindOfficialDriverSourceDir(&srcLabel);
     if (srcRoot.empty()) {
-        if (noteOut) *noteOut = L"未检测到官方华为驱动组件（请先安装 Steam 6DoF 驱动或华为官方助手）。";
+        if (noteOut) *noteOut = L"未检测到原厂驱动组件（请先安装 Steam 6DoF 驱动或原厂 PC 助手）。";
         return false;
     }
     CopyOfficialDriverTree(srcRoot, dstRoot, hasReal);
@@ -1179,7 +1317,7 @@ static bool SwitchToPatch(std::wstring& msg) {
     {
         std::wstring extNote;
         if (!EnsureOfficialDriverExtracted(&extNote)) {
-            msg = extNote + L"\n\n请先安装以下任一官方组件后再切换补丁模式：\n1) Steam「HUAWEI VR Glass 6DoF Driver」（推荐）\n2) 华为官方 VR Glass 电脑助手";
+            msg = extNote + L"\n\n请先安装以下任一组件后再切换补丁模式：\n1) Steam「6DoF Driver」（推荐）\n2) 原厂 VR 电脑助手";
             return false;
         }
         if (!extNote.empty()) r += L"  " + extNote + L"\n";
@@ -1293,7 +1431,7 @@ static bool SwitchToFactory(std::wstring& msg) {
     }
     if (Sha(main) != kOriginalSha) { msg = L"还原后哈希校验不一致，请重装驱动！\n" + r; return false; }
     r += L"  校验通过：哈希与厂商清单一致\n";
-    msg = L"已切回【原厂模式】（原版华为助手可正常使用）：\n" + r;
+    msg = L"已切回【原厂模式】（原版助手可正常使用）：\n" + r;
     return true;
 }
 
@@ -1324,21 +1462,37 @@ static std::wstring OpenXrFindHuaweiDir();
 static std::wstring StatusText() {
     bool svr = SteamVrRunning();
     bool oxr = OpenXrRunning();
-    bool dmRun = !FindProcs(L"HwVRDesktop.exe").empty();
+    bool dmRun = !FindProcs(L"DesktopMode.exe").empty() || !FindProcs(L"HwVRDesktop.exe").empty();
     std::wstring svrPid;
     for (DWORD pid : FindProcs(L"vrserver.exe")) svrPid += Fmt(L"%lu ", pid);
     bool hmdExt = HvFindGlassesDisplay();
     bool hmd = HasHmdDisplay();
     bool cv10 = HasCv10UsbDevice();
     bool dongle = Has6DofDevice();
+    arglasses::DeviceInfo arInfo{};
+    bool arAct = HvIsArGlassesActive(&arInfo);
     HwVrCtrlTelemetry tel{};
     bool hasTel = HwVrCtrlTelemetryRead(&tel, 4000ULL);
     bool hmdPresent = hmdExt || hmd || cv10 || dongle || hasTel;
 
     std::wstring s;
-    s += Fmt(L"VR 头显              : %s\r\n", hmdExt ? L"已连接（扩展模式）" : (hmdPresent ? L"已连接（直连模式）" : L"未连接"));
-    const wchar_t* trackMode = dongle ? L"6DoF 模式" : (hmdPresent ? L"3DoF 模式" : L"未就绪（请连接眼镜）");
-    s += Fmt(L"当前模式             : %s\r\n", trackMode);
+    if (arAct) {
+        arglasses::DisplayInfo adi = arglasses::FindDisplay();
+        const wchar_t* arMode = adi.found
+            ? (adi.is3D ? L"3840×1080 3D 模式" : L"1920×1080 2D 模式")
+            : L"未检测到显示器输出";
+        const wchar_t* arName = (arInfo.displayNameW && arInfo.displayNameW[0]) ? arInfo.displayNameW : L"AR 眼镜";
+        s += Fmt(L"AR 眼镜              : %s (AR 3DoF) ✓\r\n", arName);
+        s += Fmt(L"显示模式             : %s\r\n", arMode);
+        s += L"当前模式             : 3DoF 模式\r\n";
+    } else {
+        const wchar_t* vrState = hmdExt
+            ? L"HUAWEI VR Glass (CV10)（扩展模式） ✓"
+            : (hmdPresent ? L"HUAWEI VR Glass (CV10)（直连模式） ✓" : L"未连接");
+        s += Fmt(L"VR 头显              : %s\r\n", vrState);
+        const wchar_t* trackMode = dongle ? L"6DoF 模式" : (hmdPresent ? L"3DoF 模式" : L"未就绪（请连接眼镜）");
+        s += Fmt(L"当前模式             : %s\r\n", trackMode);
+    }
 
     // 3DOF 手柄 (CF20 蓝牙手柄) 实时状态与电量
     std::wstring cfStr;
@@ -1451,22 +1605,71 @@ static void WriteFileUtf8(const std::wstring& path, const std::wstring& text) {
 #define IDC_UPD_CHECK    1101
 #define IDC_UPD_GITHUB   1102
 #define IDC_UPD_STATUS   1103
-#define IDC_START_DROP   1104
-#define IDM_VR_ASK          31001
-#define IDM_VR_STEAMVR      31002
-#define IDM_VR_OPENXR       31003
-#define IDM_VR_OXR_SETUP    31004
-#define IDM_VR_PICK_STEAMVR 31011
-#define IDM_VR_PICK_OPENXR  31012
+#define IDC_DEV_VRLAUNCH_LBL  1105
+#define IDC_DEV_VRLAUNCH_MODE 1106
+#define IDC_KEEP_DESK_DISC    1107
 #define WM_TRAYICON      (WM_APP + 77)
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED    0x02E0
+#endif
 #define IDC_TIMER        1
 #define IDC_TIMER_DP     2
 
-static const int kNavWidth = 186;
+static float g_uiScale = 1.0f;
+static inline int S(int px) {
+    return (int)(px * g_uiScale + (px >= 0 ? 0.5f : -0.5f));
+}
+static inline int NavW() { return S(172); }
+
+static void UpdateUiScale(HWND h = NULL) {
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        typedef UINT (WINAPI *PFN_GetDpiForSystem)(void);
+        if (h) {
+            auto fnW = (PFN_GetDpiForWindow)GetProcAddress(u32, "GetDpiForWindow");
+            if (fnW) { UINT d = fnW(h); if (d >= 72 && d <= 480) dpi = d; }
+        } else {
+            auto fnS = (PFN_GetDpiForSystem)GetProcAddress(u32, "GetDpiForSystem");
+            if (fnS) { UINT d = fnS(); if (d >= 72 && d <= 480) dpi = d; }
+        }
+    }
+    if (dpi == 96) {
+        HDC dc = GetDC(h);
+        if (dc) {
+            int lx = GetDeviceCaps(dc, LOGPIXELSX);
+            if (lx >= 72 && lx <= 480) dpi = (UINT)lx;
+            ReleaseDC(h, dc);
+        }
+    }
+    float dpiScale = (float)dpi / 96.0f;
+
+    RECT rcWork = { 0, 0, 1920, 1080 };
+    HMONITOR hm = h ? MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                    : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (hm && GetMonitorInfoW(hm, &mi)) {
+        rcWork = mi.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0);
+    }
+    int workH = rcWork.bottom - rcWork.top;
+    float sc = dpiScale;
+    if (workH >= 1350) {
+        float resScale = (float)workH / 1080.0f;
+        if (resScale > 1.45f) resScale = 1.45f;
+        if (resScale > sc) sc = resScale;
+    }
+    if (sc < 1.0f) sc = 1.0f;
+    if (sc > 2.25f) sc = 2.25f;
+    g_uiScale = sc;
+}
+
 static int  g_curPage = 0;   // 0=首页 1=桌面投屏 2=设备与驱动 3=设置与关于
 static HWND g_navBtns[4] = {0};
 static HWND g_hStatus = NULL, g_hMsg = NULL;
-static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnStartDrop = NULL, g_btnDesktop = NULL;
+static HWND g_btnRefresh = NULL, g_btnStart = NULL, g_btnDesktop = NULL;
 static HWND g_mainSwitch = NULL;
 static HWND g_capLblView = NULL, g_capLblAsp = NULL, g_capLblQual = NULL, g_capLblDir = NULL, g_capLblAud = NULL;
 static HWND g_cbCapView = NULL, g_cbCapAspect = NULL, g_cbCapQual = NULL, g_cbCapAudio = NULL;
@@ -1474,14 +1677,18 @@ static HWND g_edCapDir = NULL, g_btnCapBrowse = NULL, g_btnCapOpen = NULL;
 static HWND g_btnCapShot = NULL, g_btnCapRec = NULL, g_capHint = NULL;
 static bool g_homeRecOn = false;
 static std::wstring g_homeLastCapFile;
-static HWND g_chkAutoDesk = NULL, g_chkAutoBoot = NULL;
+static HWND g_chkAutoDesk = NULL, g_chkAutoBoot = NULL, g_chkKeepDeskDisc = NULL;
 static HWND g_lblAmdVr = NULL, g_cbAmdVr = NULL;
+static HWND g_lblVrLaunch = NULL, g_cbVrLaunch = NULL;
 static HWND g_lblOxr = NULL, g_cbOxrMode = NULL, g_chkOxr3Dof = NULL;
 static HWND g_devHint = NULL, g_devLog = NULL;
 #define IDC_ADV_DIAG     1091
 #define IDC_ADV_OXR      1092
 static HWND g_btnVrMode = NULL, g_btnCf20Pair = NULL, g_btnPose = NULL, g_btnDiag = NULL, g_btnOxr = NULL;
 static bool g_cachedSvr = false, g_cachedOxr = false, g_cachedDesk = false;
+static bool g_prevDeskRunning = false;
+static bool g_prevGlassesConn = false;
+static bool g_deskManualStopped = false;
 static ULONGLONG g_runStateTick = 0;
 static bool g_pageInited = false;
 static HWND g_btnCheckUpd = NULL, g_btnGithubLog = NULL, g_lblUpdStatus = NULL;
@@ -1499,7 +1706,7 @@ static void TrayAdd(HWND h, bool add) {
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
         if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-        wcscpy(nid.szTip, L"HwVRGlassLite");
+        wcscpy(nid.szTip, L"XGlassDesktop");
         g_trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
     } else if (g_trayAdded) {
         Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -1512,11 +1719,14 @@ static void SetBootAutostart(bool on) {
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, NULL, 0,
                         KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
     if (on) {
-        // 命令行必须是 "<目录>\\HwVRGlassLite.exe" --tray（目录与文件名之间要有分隔符）
-        std::wstring cmd = L"\"" + ExeDir() + L"\\HwVRGlassLite.exe\" --tray";
-        RegSetValueExW(k, L"HwVRGlassLite", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+        std::wstring cmd = L"\"" + ExeDir() + L"\\XGlassDesktop.exe\" --tray";
+        RegSetValueExW(k, L"XGlassDesktop", 0, REG_SZ, (const BYTE*)cmd.c_str(),
                        (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+        RegDeleteValueW(k, L"HWlite");
+        RegDeleteValueW(k, L"HwVRGlassLite");
     } else {
+        RegDeleteValueW(k, L"XGlassDesktop");
+        RegDeleteValueW(k, L"HWlite");
         RegDeleteValueW(k, L"HwVRGlassLite");
     }
     RegCloseKey(k);
@@ -1524,17 +1734,310 @@ static void SetBootAutostart(bool on) {
 static bool GetBootAutostart() {
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return false;
-    bool on = RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
+    bool on = (RegQueryValueExW(k, L"XGlassDesktop", NULL, NULL, NULL, NULL) == ERROR_SUCCESS) ||
+              (RegQueryValueExW(k, L"HWlite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS) ||
+              (RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
     RegCloseKey(k);
     return on;
 }
-static std::wstring ClientIni() { return ExeDir() + L"\\HwVRGlassLite.ini"; }
-// 旧版本因为转义写错，把 ini 写到了 <目录名>HwVRGlassLite.ini（没有分隔符）。
-// 启动时把它挪回正确位置，别丢已有的设置。
+static std::wstring ClientIni() { return ExeDir() + L"\\XGlassDesktop.ini"; }
+// 兼容迁移旧版 HwVRGlassLite.ini（及更早无分隔符误写文件）至 XGlassDesktop.ini，保留全部已有设置
 static void MigrateLegacyIni() {
-    std::wstring bad  = ExeDir() + L"HwVRGlassLite.ini";
     std::wstring good = ClientIni();
-    if (!FileExists(good) && FileExists(bad)) CopyFileW(bad.c_str(), good.c_str(), TRUE);
+    if (FileExists(good)) return;
+    std::wstring legacy = ExeDir() + L"\\HwVRGlassLite.ini";
+    if (FileExists(legacy)) {
+        if (!MoveFileExW(legacy.c_str(), good.c_str(), MOVEFILE_COPY_ALLOWED)) {
+            CopyFileW(legacy.c_str(), good.c_str(), TRUE);
+        }
+        return;
+    }
+    std::wstring bad = ExeDir() + L"HwVRGlassLite.ini";
+    if (FileExists(bad)) CopyFileW(bad.c_str(), good.c_str(), TRUE);
+}
+// 将指向旧 HwVRGlassLite.exe 的 .lnk 快捷方式目标更新为当前目录的 XGlassDesktop.exe
+static void RetargetShortcutIfLegacy(const std::wstring& lnkPath) {
+    DWORD attr = GetFileAttributesW(lnkPath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    IShellLinkW* psl = NULL;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&psl)) || !psl)
+        return;
+    IPersistFile* ppf = NULL;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void**)&ppf)) && ppf) {
+        if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READWRITE))) {
+            wchar_t curTarget[MAX_PATH] = {0};
+            if (SUCCEEDED(psl->GetPath(curTarget, MAX_PATH, NULL, 0)) && curTarget[0]) {
+                std::wstring low = curTarget;
+                for (size_t i = 0; i < low.size(); i++) low[i] = (wchar_t)towlower(low[i]);
+                const std::wstring oldExe = L"hwvrglasslite.exe";
+                if (low.size() >= oldExe.size() &&
+                    low.compare(low.size() - oldExe.size(), oldExe.size(), oldExe) == 0) {
+                    std::wstring newExe = ExeDir() + L"\\XGlassDesktop.exe";
+                    if (FileExists(newExe)) {
+                        psl->SetPath(newExe.c_str());
+                        psl->SetWorkingDirectory(ExeDir().c_str());
+                        ppf->Save(lnkPath.c_str(), TRUE);
+                    }
+                }
+            }
+        }
+        ppf->Release();
+    }
+    psl->Release();
+}
+// 幂等迁移旧品牌注册表项、卸载显示名与开始菜单/桌面快捷方式至 XGlassDesktop（不触碰硬件驱动兼容键）
+static void MigrateLegacyShortcutFile(const std::wstring& oldPath, const std::wstring& newPath, bool retargetExe = false) {
+    DWORD aOld = GetFileAttributesW(oldPath.c_str());
+    if (aOld != INVALID_FILE_ATTRIBUTES && !(aOld & FILE_ATTRIBUTE_DIRECTORY)) {
+        DWORD aNew = GetFileAttributesW(newPath.c_str());
+        if (aNew == INVALID_FILE_ATTRIBUTES) {
+            MoveFileExW(oldPath.c_str(), newPath.c_str(), 0);
+        } else {
+            DeleteFileW(oldPath.c_str());
+        }
+    }
+    if (retargetExe) RetargetShortcutIfLegacy(newPath);
+}
+static void MigrateLegacyBrandNames() {
+    auto copyRegValues = [](HKEY hOld, HKEY hNew, bool overwrite) {
+        DWORD maxNameLen = 0, maxDataLen = 0;
+        RegQueryInfoKeyW(hOld, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &maxNameLen, &maxDataLen, NULL, NULL);
+        std::vector<wchar_t> nameBuf((maxNameLen < 256 ? 256 : maxNameLen) + 2);
+        std::vector<BYTE> dataBuf((maxDataLen < 4096 ? 4096 : maxDataLen) + 4);
+        for (DWORD idx = 0; ; idx++) {
+            DWORD nLen = (DWORD)nameBuf.size(), type = 0, dLen = (DWORD)dataBuf.size();
+            if (RegEnumValueW(hOld, idx, nameBuf.data(), &nLen, NULL, &type, dataBuf.data(), &dLen) != ERROR_SUCCESS) break;
+            if (overwrite || RegQueryValueExW(hNew, nameBuf.data(), NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+                RegSetValueExW(hNew, nameBuf.data(), 0, type, dataBuf.data(), dLen);
+            }
+        }
+    };
+    // 1) HKCU\Software\{HWlite, HwVRGlassLite} -> HKCU\Software\XGlassDesktop
+    {
+        const wchar_t* oldKeys[2] = { L"Software\\HWlite", L"Software\\HwVRGlassLite" };
+        for (int ki = 0; ki < 2; ki++) {
+            HKEY hOld = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, oldKeys[ki], 0, KEY_READ, &hOld) == ERROR_SUCCESS) {
+                HKEY hNew = NULL;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\XGlassDesktop", 0, NULL, 0,
+                                    KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &hNew, NULL) == ERROR_SUCCESS) {
+                    copyRegValues(hOld, hNew, false);
+                    RegCloseKey(hNew);
+                    RegCloseKey(hOld);
+                    hOld = NULL;
+                    RegDeleteTreeW(HKEY_CURRENT_USER, oldKeys[ki]);
+                }
+                if (hOld) RegCloseKey(hOld);
+            }
+        }
+    }
+    // 2) HKCU\...\Run: {HWlite, HwVRGlassLite} -> XGlassDesktop ("<ExeDir>\XGlassDesktop.exe" --tray)
+    {
+        HKEY k = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            bool hadLegacy = (RegQueryValueExW(k, L"HWlite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS) ||
+                             (RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+            if (hadLegacy) {
+                if (RegQueryValueExW(k, L"XGlassDesktop", NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
+                    std::wstring cmd = L"\"" + ExeDir() + L"\\XGlassDesktop.exe\" --tray";
+                    RegSetValueExW(k, L"XGlassDesktop", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                                   (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+                }
+                RegDeleteValueW(k, L"HWlite");
+                RegDeleteValueW(k, L"HwVRGlassLite");
+            }
+            RegCloseKey(k);
+        }
+    }
+    // 3) HKLM\SOFTWARE\{HWlite, HwVRGlassLite}（含 WOW6432Node）-> HKLM\SOFTWARE\XGlassDesktop
+    {
+        const wchar_t* oldNames[2] = { L"HWlite", L"HwVRGlassLite" };
+        const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+        for (int ni = 0; ni < 2; ni++) {
+            std::wstring oldPath = std::wstring(L"SOFTWARE\\") + oldNames[ni];
+            for (int vi = 0; vi < 2; vi++) {
+                HKEY hOld = NULL;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, oldPath.c_str(), 0, KEY_READ | views[vi], &hOld) == ERROR_SUCCESS) {
+                    HKEY hNew = NULL;
+                    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\XGlassDesktop", 0, NULL, 0,
+                                        KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY, NULL, &hNew, NULL) == ERROR_SUCCESS) {
+                        copyRegValues(hOld, hNew, false);
+                        RegCloseKey(hNew);
+                        RegCloseKey(hOld);
+                        hOld = NULL;
+                        HKEY hSoft = NULL;
+                        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0,
+                                          DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | views[vi], &hSoft) == ERROR_SUCCESS) {
+                            RegDeleteTreeW(hSoft, oldNames[ni]);
+                            RegCloseKey(hSoft);
+                        }
+                    }
+                    if (hOld) RegCloseKey(hOld);
+                }
+            }
+        }
+    }
+    // 4) 卸载注册表键名与键值完整迁移（{...HWVRGLASSLITE}_is1 / {...HWLITE}_is1 -> {...XGLASSDESKTOP}_is1）
+    {
+        const wchar_t* uninstRoot = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+        const wchar_t* oldKeys[2] = {
+            L"{8F3A21C4-6D2B-4E77-9B1C-HWLITE}_is1",
+            L"{8F3A21C4-6D2B-4E77-9B1C-HWVRGLASSLITE}_is1"
+        };
+        const wchar_t* newKeyName = L"{8F3A21C4-6D2B-4E77-9B1C-XGLASSDESKTOP}_is1";
+        std::wstring newSub = std::wstring(uninstRoot) + L"\\" + newKeyName;
+        const std::wstring newDisp = L"XGlassDesktop VR / AR 客户端 1.6.5";
+        const std::wstring newIconGrp = L"XGlassDesktop";
+        const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+        for (int ki = 0; ki < 2; ki++) {
+            std::wstring oldSub = std::wstring(uninstRoot) + L"\\" + oldKeys[ki];
+            for (int vi = 0; vi < 2; vi++) {
+                HKEY hOld = NULL;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, oldSub.c_str(), 0, KEY_READ | views[vi], &hOld) == ERROR_SUCCESS) {
+                    HKEY hNew = NULL;
+                    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, newSub.c_str(), 0, NULL, 0,
+                                        KEY_QUERY_VALUE | KEY_SET_VALUE | views[vi], NULL, &hNew, NULL) == ERROR_SUCCESS) {
+                        copyRegValues(hOld, hNew, false);
+                        RegSetValueExW(hNew, L"Inno Setup: Icon Group", 0, REG_SZ, (const BYTE*)newIconGrp.c_str(),
+                                       (DWORD)((newIconGrp.size() + 1) * sizeof(wchar_t)));
+                        RegSetValueExW(hNew, L"DisplayName", 0, REG_SZ, (const BYTE*)newDisp.c_str(),
+                                       (DWORD)((newDisp.size() + 1) * sizeof(wchar_t)));
+                        RegCloseKey(hNew);
+                        RegCloseKey(hOld);
+                        hOld = NULL;
+                        HKEY hParent = NULL;
+                        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, uninstRoot, 0,
+                                          DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | views[vi], &hParent) == ERROR_SUCCESS) {
+                            RegDeleteTreeW(hParent, oldKeys[ki]);
+                            RegCloseKey(hParent);
+                        }
+                    }
+                    if (hOld) RegCloseKey(hOld);
+                }
+            }
+        }
+    }
+    // 4b) MuiCache 显示名更新与旧安装包残留清理
+    {
+        auto toLowerW = [](const std::wstring& s) {
+            std::wstring r = s;
+            for (size_t i = 0; i < r.size(); i++) r[i] = (wchar_t)towlower(r[i]);
+            return r;
+        };
+        HKEY hMui = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache",
+                          0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hMui) == ERROR_SUCCESS) {
+            DWORD maxNameLen = 0;
+            RegQueryInfoKeyW(hMui, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &maxNameLen, NULL, NULL, NULL);
+            std::vector<wchar_t> nameBuf((maxNameLen < 512 ? 512 : maxNameLen) + 2);
+            std::vector<std::wstring> toUpdate;
+            std::vector<std::wstring> toDelete;
+            const std::wstring sufOld = L"hwvrglasslite.exe.friendlyappname";
+            const std::wstring sufNew = L"xglassdesktop.exe.friendlyappname";
+            for (DWORD idx = 0; ; idx++) {
+                DWORD nLen = (DWORD)nameBuf.size(), type = 0;
+                if (RegEnumValueW(hMui, idx, nameBuf.data(), &nLen, NULL, &type, NULL, NULL) != ERROR_SUCCESS) break;
+                std::wstring orig(nameBuf.data(), nLen);
+                std::wstring low = toLowerW(orig);
+                if (low.find(L"hwvrglasslite-setup-") != std::wstring::npos ||
+                    low.find(L"hwlite-setup-") != std::wstring::npos) {
+                    toDelete.push_back(orig);
+                } else if ((low.size() >= sufOld.size() && low.compare(low.size() - sufOld.size(), sufOld.size(), sufOld) == 0) ||
+                           (low.size() >= sufNew.size() && low.compare(low.size() - sufNew.size(), sufNew.size(), sufNew) == 0)) {
+                    toUpdate.push_back(orig);
+                }
+            }
+            const std::wstring appName = L"XGlassDesktop";
+            for (size_t i = 0; i < toUpdate.size(); i++) {
+                RegSetValueExW(hMui, toUpdate[i].c_str(), 0, REG_SZ, (const BYTE*)appName.c_str(),
+                               (DWORD)((appName.size() + 1) * sizeof(wchar_t)));
+            }
+            for (size_t i = 0; i < toDelete.size(); i++) {
+                RegDeleteValueW(hMui, toDelete[i].c_str());
+            }
+            RegCloseKey(hMui);
+        }
+        // 4c) Start Menu 历史缓存清理（HKCU\...\UFH\SHC）
+        HKEY hShc = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\Microsoft\\Windows\\CurrentVersion\\UFH\\SHC",
+                          0, KEY_QUERY_VALUE | KEY_SET_VALUE, &hShc) == ERROR_SUCCESS) {
+            DWORD maxNameLen = 0, maxDataLen = 0;
+            RegQueryInfoKeyW(hShc, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &maxNameLen, &maxDataLen, NULL, NULL);
+            std::vector<wchar_t> nameBuf((maxNameLen < 256 ? 256 : maxNameLen) + 2);
+            std::vector<BYTE> dataBuf((maxDataLen < 4096 ? 4096 : maxDataLen) + 4);
+            std::vector<std::wstring> toDelete;
+            for (DWORD idx = 0; ; idx++) {
+                DWORD nLen = (DWORD)nameBuf.size(), type = 0, dLen = (DWORD)dataBuf.size();
+                if (RegEnumValueW(hShc, idx, nameBuf.data(), &nLen, NULL, &type, dataBuf.data(), &dLen) != ERROR_SUCCESS) break;
+                if ((type == REG_MULTI_SZ || type == REG_SZ || type == REG_EXPAND_SZ) && dLen >= sizeof(wchar_t)) {
+                    size_t wc = dLen / sizeof(wchar_t);
+                    const wchar_t* wp = reinterpret_cast<const wchar_t*>(dataBuf.data());
+                    std::wstring flat(wc, L' ');
+                    for (size_t k = 0; k < wc; k++) {
+                        flat[k] = (wp[k] == L'\0') ? L'\n' : (wchar_t)towlower(wp[k]);
+                    }
+                    if (flat.find(L"\\start menu\\programs\\hwvrglasslite\\") != std::wstring::npos ||
+                        flat.find(L"\\start menu\\programs\\hwlite\\") != std::wstring::npos) {
+                        toDelete.push_back(std::wstring(nameBuf.data(), nLen));
+                    }
+                }
+            }
+            for (size_t i = 0; i < toDelete.size(); i++) {
+                RegDeleteValueW(hShc, toDelete[i].c_str());
+            }
+            RegCloseKey(hShc);
+        }
+    }
+    // 5) 开始菜单目录与快捷方式迁移（HwVRGlassLite / HWlite -> XGlassDesktop，并修正 .lnk 指向 XGlassDesktop.exe）
+    {
+        wchar_t progDir[MAX_PATH] = {0};
+        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_COMMON_PROGRAMS, NULL, 0, progDir)) && progDir[0]) {
+            std::wstring newDir = std::wstring(progDir) + L"\\XGlassDesktop";
+            const wchar_t* oldFolders[2] = { L"HWlite", L"HwVRGlassLite" };
+            for (int fi = 0; fi < 2; fi++) {
+                std::wstring oldDir = std::wstring(progDir) + L"\\" + oldFolders[fi];
+                DWORD aOld = GetFileAttributesW(oldDir.c_str());
+                if (aOld != INVALID_FILE_ATTRIBUTES && (aOld & FILE_ATTRIBUTE_DIRECTORY)) {
+                    DWORD aNew = GetFileAttributesW(newDir.c_str());
+                    if (aNew == INVALID_FILE_ATTRIBUTES) {
+                        MoveFileW(oldDir.c_str(), newDir.c_str());
+                    } else {
+                        MigrateLegacyShortcutFile(oldDir + L"\\HwVRGlassLite 客户端.lnk", newDir + L"\\XGlassDesktop.lnk", true);
+                        MigrateLegacyShortcutFile(oldDir + L"\\HwVRGlassLite.lnk",       newDir + L"\\XGlassDesktop.lnk", true);
+                        MigrateLegacyShortcutFile(oldDir + L"\\HWlite.lnk",              newDir + L"\\XGlassDesktop.lnk", true);
+                        MigrateLegacyShortcutFile(oldDir + L"\\卸载 HwVRGlassLite.lnk",  newDir + L"\\卸载 XGlassDesktop.lnk", false);
+                        MigrateLegacyShortcutFile(oldDir + L"\\卸载 HWlite.lnk",         newDir + L"\\卸载 XGlassDesktop.lnk", false);
+                        RemoveDirectoryW(oldDir.c_str());
+                    }
+                }
+            }
+            DWORD aNew = GetFileAttributesW(newDir.c_str());
+            if (aNew != INVALID_FILE_ATTRIBUTES && (aNew & FILE_ATTRIBUTE_DIRECTORY)) {
+                MigrateLegacyShortcutFile(newDir + L"\\HwVRGlassLite 客户端.lnk", newDir + L"\\XGlassDesktop.lnk", true);
+                MigrateLegacyShortcutFile(newDir + L"\\HwVRGlassLite.lnk",       newDir + L"\\XGlassDesktop.lnk", true);
+                MigrateLegacyShortcutFile(newDir + L"\\HWlite.lnk",              newDir + L"\\XGlassDesktop.lnk", true);
+                MigrateLegacyShortcutFile(newDir + L"\\卸载 HwVRGlassLite.lnk",  newDir + L"\\卸载 XGlassDesktop.lnk", false);
+                MigrateLegacyShortcutFile(newDir + L"\\卸载 HWlite.lnk",         newDir + L"\\卸载 XGlassDesktop.lnk", false);
+                RetargetShortcutIfLegacy(newDir + L"\\XGlassDesktop.lnk");
+            }
+        }
+    }
+    // 6) 公共桌面与当前用户桌面快捷方式迁移并修正目标 EXE
+    {
+        const int csidls[2] = { CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_DESKTOPDIRECTORY };
+        for (int i = 0; i < 2; i++) {
+            wchar_t dDir[MAX_PATH] = {0};
+            if (SUCCEEDED(SHGetFolderPathW(NULL, csidls[i], NULL, 0, dDir)) && dDir[0]) {
+                std::wstring base = std::wstring(dDir) + L"\\";
+                MigrateLegacyShortcutFile(base + L"HwVRGlassLite 客户端.lnk", base + L"XGlassDesktop.lnk", true);
+                MigrateLegacyShortcutFile(base + L"HwVRGlassLite.lnk",       base + L"XGlassDesktop.lnk", true);
+                MigrateLegacyShortcutFile(base + L"HWlite.lnk",              base + L"XGlassDesktop.lnk", true);
+                RetargetShortcutIfLegacy(base + L"XGlassDesktop.lnk");
+            }
+        }
+    }
 }
 static bool ProcExists(const wchar_t* name) {
     HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1559,42 +2062,60 @@ static void KillProcByName(const wchar_t* name) {
     } while (Process32NextW(hs, &pe));
     CloseHandle(hs);
 }
-static bool DeskRunning() { return ProcExists(L"HwVRDesktop.exe"); }
-static void StopDesktop() { KillProcByName(L"HwVRDesktop.exe"); Sleep(400); }
+static bool DeskRunning() { return ProcExists(L"DesktopMode.exe") || ProcExists(L"HwVRDesktop.exe"); }
+static void StopDesktop(bool restoreAr2D = true) {
+    KillProcByName(L"DesktopMode.exe");
+    KillProcByName(L"HwVRDesktop.exe");
+    Sleep(280);
+    g_prevDeskRunning = false;
+    if (restoreAr2D) {
+        arglasses::DeviceInfo arInfo{};
+        if (HvIsArGlassesActive(&arInfo) && arInfo.supportsHid3D) {
+            arglasses::SetMode2D();
+        }
+    }
+}
 static int ReadVrLaunchMode() {
-    int m = (int)GetPrivateProfileIntW(L"general", L"vr_launch_mode", 0, ClientIni().c_str());
-    return (m >= 0 && m <= 2) ? m : 0; // 0=启动时选择 1=固定SteamVR 2=固定OpenXR
+    int m = (int)GetPrivateProfileIntW(L"general", L"vr_launch_mode", 1, ClientIni().c_str());
+    return (m == 2) ? 2 : 1; // 1=SteamVR（默认，通用） 2=OnlyLix的OpenXR（仅华为 VR）
 }
 static void SaveVrLaunchMode(int m) {
-    if (m < 0 || m > 2) m = 0;
-    wchar_t b[8]; swprintf(b, 8, L"%d", m);
+    int v = (m == 2) ? 2 : 1;
+    wchar_t b[8]; swprintf(b, 8, L"%d", v);
     WritePrivateProfileStringW(L"general", L"vr_launch_mode", b, ClientIni().c_str());
 }
 static void UpdateModeButtons() {
     static int sLastState = -1;
     bool svr = SteamVrRunning(), oxr = OpenXrRunning(), desk = DeskRunning();
     bool vr = svr || oxr;
+    bool isRayNeo = HvIsArGlassesActive(NULL);
+    bool isRayNeo3D = false;
+    if (isRayNeo) {
+        arglasses::DisplayInfo rdi = arglasses::FindDisplay();
+        isRayNeo3D = (rdi.found && rdi.is3D);
+    }
     bool isExt = HvFindGlassesDisplay();
-    int vrm = ReadVrLaunchMode();
-    int st = (svr ? 32 : 0) | (oxr ? 16 : 0) | (desk ? 8 : 0) | (isExt ? 4 : 0) | vrm;
+    int vrm = isRayNeo ? 1 : ReadVrLaunchMode();
+    int st = (isRayNeo ? 128 : 0) | (isRayNeo3D ? 64 : 0) | (svr ? 32 : 0) | (oxr ? 16 : 0) | (desk ? 8 : 0) | (isExt ? 4 : 0) | vrm;
     if (g_btnStart) {
-        const wchar_t* label = L"启动 VR 模式";
-        if (vr) label = L"关闭 VR 模式";
-        else if (vrm == 1) label = L"启动 VR · SteamVR";
-        else if (vrm == 2) label = L"启动 VR · OnlyLix的OpenXR";
-        SetWindowTextW(g_btnStart, label);
+        SetWindowTextW(g_btnStart, vr ? L"关闭 VR 模式" : L"启动 VR 模式");
     }
     if (g_btnDesktop) SetWindowTextW(g_btnDesktop, desk ? L"关闭桌面模式" : (vr ? L"切换桌面模式" : L"启动桌面模式"));
-    if (g_btnVrMode)  SetWindowTextW(g_btnVrMode,  isExt ? L"切换为直连模式" : L"切换为扩展模式");
+    if (g_btnVrMode) {
+        if (isRayNeo) {
+            SetWindowTextW(g_btnVrMode, isRayNeo3D ? L"切换为 1920×1080 2D 模式" : L"切换为 3840×1080 3D 模式");
+        } else {
+            SetWindowTextW(g_btnVrMode, isExt ? L"切换为直连模式" : L"切换为扩展模式");
+        }
+    }
     if (st != sLastState) {
         sLastState = st;
-        if (g_btnStart)     InvalidateRect(g_btnStart, NULL, TRUE);
-        if (g_btnStartDrop) InvalidateRect(g_btnStartDrop, NULL, TRUE);
-        if (g_btnDesktop)   InvalidateRect(g_btnDesktop, NULL, TRUE);
-        if (g_btnVrMode)    InvalidateRect(g_btnVrMode, NULL, TRUE);
+        if (g_btnStart)   InvalidateRect(g_btnStart, NULL, TRUE);
+        if (g_btnDesktop) InvalidateRect(g_btnDesktop, NULL, TRUE);
+        if (g_btnVrMode)  InvalidateRect(g_btnVrMode, NULL, TRUE);
         HWND parent = g_btnStart ? GetParent(g_btnStart) : NULL;
         if (parent) {
-            RECT r = { 0, 0, 2000, 72 };
+            RECT r = { 0, 0, S(2400), S(72) };
             InvalidateRect(parent, &r, TRUE);
         }
     }
@@ -1617,16 +2138,39 @@ static COLORREF ThDanger() { return g_dark ? RGB(239, 68, 68)   : RGB(220, 38, 3
 static COLORREF ThBtn()    { return g_dark ? RGB(34, 41, 56)    : RGB(248, 250, 252); }
 static COLORREF ThBtnPr()  { return g_dark ? RGB(45, 55, 74)    : RGB(226, 232, 240); }
 static COLORREF ThBorder() { return g_dark ? RGB(46, 56, 76)    : RGB(218, 226, 236); }
-static HFONT g_fontUi = NULL, g_fontBold = NULL, g_fontTitle = NULL, g_fontSub = NULL, g_fontMono = NULL;
+static HFONT g_fontUi = NULL, g_fontBold = NULL, g_fontTitle = NULL, g_fontSub = NULL, g_fontMono = NULL, g_fontLogo = NULL;
 
-static void EnsureFonts() {
-    if (g_fontUi) return;
-    // 配合 manifest 的 gdiScaling=true 原生高 DPI 矢量渲染 + ClearType，字体清晰锐利无锯齿
-    g_fontUi    = CreateFontW(-15, 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    g_fontBold  = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    g_fontTitle = CreateFontW(-20, 0, 0, 0, FW_BOLD,     0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    g_fontSub   = CreateFontW(-13, 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    g_fontMono  = CreateFontW(-14, 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,   L"Consolas");
+static void EnsureFonts(bool forceRebuild = false, HWND reapplyRoot = NULL) {
+    if (g_fontUi && !forceRebuild) return;
+    HFONT oldUi = g_fontUi, oldBold = g_fontBold, oldTitle = g_fontTitle, oldSub = g_fontSub, oldMono = g_fontMono, oldLogo = g_fontLogo;
+    g_fontUi    = CreateFontW(-S(15), 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    g_fontBold  = CreateFontW(-S(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    g_fontTitle = CreateFontW(-S(20), 0, 0, 0, FW_BOLD,     0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    g_fontLogo  = CreateFontW(-S(19), 0, 0, 0, FW_BOLD,     0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    g_fontSub   = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    g_fontMono  = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL,   0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,   L"Consolas");
+    if (reapplyRoot) {
+        struct FontMap { HFONT oUi, oBold, oTitle, oSub, oMono, oLogo; };
+        FontMap fm = { oldUi, oldBold, oldTitle, oldSub, oldMono, oldLogo };
+        EnumChildWindows(reapplyRoot, [](HWND c, LPARAM lp) -> BOOL {
+            auto* m = (FontMap*)lp;
+            HFONT cur = (HFONT)SendMessageW(c, WM_GETFONT, 0, 0);
+            HFONT next = g_fontUi;
+            if (cur == m->oBold)       next = g_fontBold;
+            else if (cur == m->oTitle) next = g_fontTitle;
+            else if (cur == m->oSub)   next = g_fontSub;
+            else if (cur == m->oMono)  next = g_fontMono;
+            else if (cur == m->oLogo)  next = g_fontLogo;
+            SendMessageW(c, WM_SETFONT, (WPARAM)next, FALSE);
+            return TRUE;
+        }, (LPARAM)&fm);
+    }
+    if (oldUi)    DeleteObject(oldUi);
+    if (oldBold)  DeleteObject(oldBold);
+    if (oldTitle) DeleteObject(oldTitle);
+    if (oldSub)   DeleteObject(oldSub);
+    if (oldMono)  DeleteObject(oldMono);
+    if (oldLogo)  DeleteObject(oldLogo);
 }
 
 static void ApplyWindowTheme(HWND h) {
@@ -1650,20 +2194,20 @@ static void DrawCard(HDC dc, int x, int y, int w, int h, const wchar_t* title) {
     HBRUSH br = CreateSolidBrush(ThCard());
     HPEN pen = CreatePen(PS_SOLID, 1, ThBorder());
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-    RoundRect(dc, x, y, x + w, y + h, 14, 14);
+    RoundRect(dc, x, y, x + w, y + h, S(14), S(14));
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(br); DeleteObject(pen);
     if (title && title[0]) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, ThText());
         HGDIOBJ of = SelectObject(dc, g_fontBold);
-        RECT tr = { x + 16, y + 10, x + w - 16, y + 34 };
+        RECT tr = { x + S(16), y + S(10), x + w - S(16), y + S(34) };
         DrawTextW(dc, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
         HPEN div = CreatePen(PS_SOLID, 1, ThBorder());
         HGDIOBJ od = SelectObject(dc, div);
-        MoveToEx(dc, x + 16, y + 38, NULL);
-        LineTo(dc, x + w - 16, y + 38);
+        MoveToEx(dc, x + S(16), y + S(38), NULL);
+        LineTo(dc, x + w - S(16), y + S(38));
         SelectObject(dc, od);
         DeleteObject(div);
     }
@@ -1695,12 +2239,12 @@ static bool SystemUsesDark() {
     return dark;
 }
 static void LoadTheme() {
-    g_themeCfg = _wtoi(ReadRegStr(HKEY_CURRENT_USER, L"Software\\HwVRGlassLite", L"Theme", L"0").c_str());
+    g_themeCfg = _wtoi(ReadRegStr(HKEY_CURRENT_USER, L"Software\\XGlassDesktop", L"Theme", L"0").c_str());
     if (g_themeCfg < 0 || g_themeCfg > 2) g_themeCfg = 0;
     g_dark = (g_themeCfg == 2) || (g_themeCfg == 0 && SystemUsesDark());
 }
 static void SaveTheme(int v) {
-    RegWriteStr(HKEY_CURRENT_USER, L"Software\\HwVRGlassLite", L"Theme", v == 0 ? L"0" : (v == 1 ? L"1" : L"2"));
+    RegWriteStr(HKEY_CURRENT_USER, L"Software\\XGlassDesktop", L"Theme", v == 0 ? L"0" : (v == 1 ? L"1" : L"2"));
 }
 static void RebuildBrushes() {
     if (g_brCard) DeleteObject(g_brCard);
@@ -1734,7 +2278,7 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
             HBRUSH bgBr = CreateSolidBrush(active ? ThNavAct() : ThBtnPr());
             HPEN pen = CreatePen(PS_SOLID, 1, active ? ThNavAct() : ThBtnPr());
             HGDIOBJ ob = SelectObject(dc, bgBr), op = SelectObject(dc, pen);
-            RoundRect(dc, d->rcItem.left + 8, d->rcItem.top + 2, d->rcItem.right - 8, d->rcItem.bottom - 2, 10, 10);
+            RoundRect(dc, d->rcItem.left + S(8), d->rcItem.top + S(2), d->rcItem.right - S(8), d->rcItem.bottom - S(2), S(10), S(10));
             SelectObject(dc, ob); SelectObject(dc, op);
             DeleteObject(bgBr); DeleteObject(pen);
         }
@@ -1742,7 +2286,7 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
             HBRUSH indBr = CreateSolidBrush(ThAccent());
             HPEN indPen = CreatePen(PS_SOLID, 1, ThAccent());
             HGDIOBJ ob = SelectObject(dc, indBr), op = SelectObject(dc, indPen);
-            RoundRect(dc, d->rcItem.left + 12, d->rcItem.top + 10, d->rcItem.left + 16, d->rcItem.bottom - 10, 4, 4);
+            RoundRect(dc, d->rcItem.left + S(12), d->rcItem.top + S(10), d->rcItem.left + S(16), d->rcItem.bottom - S(10), S(4), S(4));
             SelectObject(dc, ob); SelectObject(dc, op);
             DeleteObject(indBr); DeleteObject(indPen);
         }
@@ -1750,18 +2294,17 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
         HGDIOBJ of = SelectObject(dc, active ? g_fontBold : g_fontUi);
         SetTextColor(dc, active ? ThAccent() : ThText());
         RECT r = d->rcItem;
-        r.left += 26;
+        r.left += S(26);
         DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
         return TRUE;
     }
 
     bool isVrStart   = (d->CtlID == IDC_START);
-    bool isVrDrop    = (d->CtlID == IDC_START_DROP);
     bool isDeskStart = (d->CtlID == IDC_DESKTOP);
     bool vrActive    = g_cachedSvr || g_cachedOxr;
-    bool isStop      = ((isVrStart || isVrDrop) && vrActive) || (isDeskStart && g_cachedDesk) || (d->CtlID == IDC_CAP_REC && g_homeRecOn);
-    bool primary     = (isVrStart || isVrDrop || d->CtlID == IDC_MAIN_SWITCH || d->CtlID == IDC_ADV_SWITCH || d->CtlID == IDC_ADV_VRMODE || d->CtlID == IDC_CAP_SHOT);
+    bool isStop      = (isVrStart && vrActive) || (isDeskStart && g_cachedDesk) || (d->CtlID == IDC_CAP_REC && g_homeRecOn);
+    bool primary     = (isVrStart || d->CtlID == IDC_MAIN_SWITCH || d->CtlID == IDC_ADV_SWITCH || d->CtlID == IDC_ADV_VRMODE || d->CtlID == IDC_CAP_SHOT);
     COLORREF bg = pressed ? ThBtnPr() : ThBtn();
     COLORREF border = ThBorder();
     COLORREF fg = ThText();
@@ -1785,28 +2328,13 @@ static LRESULT DrawFlatButton(const DRAWITEMSTRUCT* d) {
     HBRUSH br = CreateSolidBrush(bg);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
-    if (isVrStart) {
-        // 组合按钮左半：左侧圆角，右侧直角与下拉按钮无缝拼接
-        RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right + 10, d->rcItem.bottom, 10, 10);
-        // 右边缘细分隔线
-        HPEN sepPen = CreatePen(PS_SOLID, 1, isStop ? RGB(252, 165, 165) : RGB(147, 197, 253));
-        HGDIOBJ os = SelectObject(dc, sepPen);
-        MoveToEx(dc, d->rcItem.right - 1, d->rcItem.top + 6, NULL);
-        LineTo(dc, d->rcItem.right - 1, d->rcItem.bottom - 6);
-        SelectObject(dc, os);
-        DeleteObject(sepPen);
-    } else if (isVrDrop) {
-        // 组合按钮右半：左侧直角，右侧圆角
-        RoundRect(dc, d->rcItem.left - 10, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
-    } else {
-        RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, 10, 10);
-    }
+    RoundRect(dc, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, S(10), S(10));
     SelectObject(dc, ob); SelectObject(dc, op);
     DeleteObject(br); DeleteObject(pen);
     HGDIOBJ of = SelectObject(dc, (primary || isDeskStart || isStop) ? g_fontBold : g_fontUi);
     SetTextColor(dc, fg);
     RECT r = d->rcItem;
-    if (pressed) OffsetRect(&r, 0, 1);
+    if (pressed) OffsetRect(&r, 0, S(1));
     DrawTextW(dc, txt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, of);
     return TRUE;
@@ -1999,21 +2527,41 @@ static bool EnsureDirectModeEntry(std::wstring& note) {
             if (vid == 63010 && pid == 3) found3 = true;
         }
     }
-    if (found2 && found3) { note = L"SteamVR 配置里已包含本机头显直连项"; return false; }
-    if (!found2) pairs.push_back(std::make_pair(63010, 2));
-    if (!found3) pairs.push_back(std::make_pair(63010, 3));
-    std::string nb = "\"direct_mode\" : {\n      \"count\" : " + std::to_string((int)pairs.size());
-    for (size_t i = 0; i < pairs.size(); i++) {
-        nb += ",\n      \"edidPid" + std::to_string(i) + "\" : " + std::to_string(pairs[i].second);
-        nb += ",\n      \"edidVid" + std::to_string(i) + "\" : " + std::to_string(pairs[i].first);
+    bool dmBoolFlipped = false;
+    {
+        size_t pos = text.find("\"directMode\"");
+        if (pos != std::string::npos) {
+            size_t col = text.find(':', pos);
+            if (col != std::string::npos) {
+                size_t val = text.find("false", col);
+                size_t nl  = text.find('\n', col);
+                if (val != std::string::npos && (nl == std::string::npos || val < nl)) {
+                    text.replace(val, 5, "true");
+                    dmBoolFlipped = true;
+                }
+            }
+        }
     }
-    nb += "\n   }";
-    if (k != std::string::npos && b != std::string::npos && e != std::string::npos) {
-        text.replace(k, e - k + 1, nb);
-    } else {
-        size_t first = text.find('{');
-        if (first == std::string::npos) { note = L"配置文件格式不认识"; return false; }
-        text.insert(first + 1, "\n   " + nb + ",");
+    if (found2 && found3 && !dmBoolFlipped) { note = L"SteamVR 配置里已包含本机头显直连项"; return false; }
+    if (!found2 || !found3) {
+        if (!found2) pairs.push_back(std::make_pair(63010, 2));
+        if (!found3) pairs.push_back(std::make_pair(63010, 3));
+        std::string nb = "\"direct_mode\" : {\n      \"count\" : " + std::to_string((int)pairs.size());
+        for (size_t i = 0; i < pairs.size(); i++) {
+            nb += ",\n      \"edidPid" + std::to_string(i) + "\" : " + std::to_string(pairs[i].second);
+            nb += ",\n      \"edidVid" + std::to_string(i) + "\" : " + std::to_string(pairs[i].first);
+        }
+        nb += "\n   }";
+        size_t k2 = text.find("\"direct_mode\"");
+        size_t b2 = (k2 == std::string::npos) ? std::string::npos : text.find('{', k2);
+        size_t e2 = (b2 == std::string::npos) ? std::string::npos : text.find('}', b2);
+        if (k2 != std::string::npos && b2 != std::string::npos && e2 != std::string::npos) {
+            text.replace(k2, e2 - k2 + 1, nb);
+        } else {
+            size_t first = text.find('{');
+            if (first == std::string::npos) { note = L"配置文件格式不认识"; return false; }
+            text.insert(first + 1, "\n   " + nb + ",");
+        }
     }
     FILE* o = _wfopen(p.c_str(), L"wb");
     if (!o) { note = L"写入 steamvr.vrsettings 失败"; return false; }
@@ -2030,48 +2578,63 @@ static bool SetSteamVrDirectMode(bool enable, std::wstring& note) {
     std::string text; char buf[8192]; size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
     fclose(f);
+    bool dmBoolFlipped = false;
+    {
+        size_t pos = text.find("\"directMode\"");
+        if (pos != std::string::npos) {
+            size_t col = text.find(':', pos);
+            if (col != std::string::npos) {
+                size_t val = text.find("true", col);
+                size_t nl  = text.find('\n', col);
+                if (val != std::string::npos && (nl == std::string::npos || val < nl)) {
+                    text.replace(val, 4, "false");
+                    dmBoolFlipped = true;
+                }
+            }
+        }
+    }
     size_t k = text.find("\"direct_mode\"");
     size_t b = (k == std::string::npos) ? std::string::npos : text.find('{', k);
     size_t e = (b == std::string::npos) ? std::string::npos : text.find('}', b);
-    if (k == std::string::npos || b == std::string::npos || e == std::string::npos) {
-        note = L"SteamVR 已处于扩展模式";
-        return false;
-    }
-    std::string block = text.substr(b, e - b + 1);
-    int count = 0;
-    size_t c = block.find("\"count\"");
-    if (c != std::string::npos) count = atoi(block.c_str() + block.find(':', c) + 1);
-    std::vector<std::pair<int, int> > kept;
     bool removed = false;
-    for (int i = 0; i < count; i++) {
-        char kv[32], kp[32];
-        snprintf(kv, sizeof(kv), "\"edidVid%d\"", i);
-        snprintf(kp, sizeof(kp), "\"edidPid%d\"", i);
-        size_t iv = block.find(kv), ip = block.find(kp);
-        if (iv == std::string::npos || ip == std::string::npos) continue;
-        int vid = atoi(block.c_str() + block.find(':', iv) + 1);
-        int pid = atoi(block.c_str() + block.find(':', ip) + 1);
-        if (vid == 63010 && (pid == 2 || pid == 3)) { removed = true; continue; }
-        kept.push_back(std::make_pair(vid, pid));
+    if (k != std::string::npos && b != std::string::npos && e != std::string::npos) {
+        std::string block = text.substr(b, e - b + 1);
+        int count = 0;
+        size_t c = block.find("\"count\"");
+        if (c != std::string::npos) count = atoi(block.c_str() + block.find(':', c) + 1);
+        std::vector<std::pair<int, int> > kept;
+        for (int i = 0; i < count; i++) {
+            char kv[32], kp[32];
+            snprintf(kv, sizeof(kv), "\"edidVid%d\"", i);
+            snprintf(kp, sizeof(kp), "\"edidPid%d\"", i);
+            size_t iv = block.find(kv), ip = block.find(kp);
+            if (iv == std::string::npos || ip == std::string::npos) continue;
+            int vid = atoi(block.c_str() + block.find(':', iv) + 1);
+            int pid = atoi(block.c_str() + block.find(':', ip) + 1);
+            if (vid == 63010 && (pid == 2 || pid == 3)) { removed = true; continue; }
+            kept.push_back(std::make_pair(vid, pid));
+        }
+        if (removed) {
+            std::string nb = "\"direct_mode\" : {\n      \"count\" : " + std::to_string((int)kept.size());
+            for (size_t i = 0; i < kept.size(); i++) {
+                nb += ",\n      \"edidPid" + std::to_string(i) + "\" : " + std::to_string(kept[i].second);
+                nb += ",\n      \"edidVid" + std::to_string(i) + "\" : " + std::to_string(kept[i].first);
+            }
+            nb += "\n   }";
+            text.replace(k, e - k + 1, nb);
+        }
     }
-    if (!removed) { note = L"SteamVR 已处于扩展模式"; return false; }
-    std::string nb = "\"direct_mode\" : {\n      \"count\" : " + std::to_string((int)kept.size());
-    for (size_t i = 0; i < kept.size(); i++) {
-        nb += ",\n      \"edidPid" + std::to_string(i) + "\" : " + std::to_string(kept[i].second);
-        nb += ",\n      \"edidVid" + std::to_string(i) + "\" : " + std::to_string(kept[i].first);
-    }
-    nb += "\n   }";
-    text.replace(k, e - k + 1, nb);
+    if (!removed && !dmBoolFlipped) { note = L"SteamVR 已处于扩展模式"; return false; }
     FILE* o = _wfopen(p.c_str(), L"wb");
     if (!o) { note = L"写入 steamvr.vrsettings 失败"; return false; }
     fwrite(text.data(), 1, text.size(), o);
     fclose(o);
-    note = L"已切为 SteamVR 扩展模式（移除 direct_mode 直连项）";
+    note = L"已切为 SteamVR 扩展模式（关闭直连模式）";
     return true;
 }
 static void SwitchToDirectMode(std::wstring& msg) {
     std::wstring r;
-    if (DeskRunning()) { StopDesktop(); r += L"已关闭桌面模式\r\n"; }
+    if (DeskRunning()) { StopDesktop(false); r += L"已关闭桌面模式\r\n"; }
     if (OpenXrRunning()) { StopHuaweiOpenXr(); r += L"已关闭外置 OnlyLix的OpenXR\r\n"; }
     if (SteamVrRunning()) { std::wstring kr; KillSteamVr(kr); r += L"已关闭 SteamVR\r\n"; Sleep(1500); }
     std::wstring note; ApplyGpuVrMode(false, note);
@@ -2109,16 +2672,25 @@ static void ThemeRefresh() {
 }
 
 static void RefreshDriverUi() {
+    bool arAct = HvIsArGlassesActive(NULL);
     DrvState s = GetDrvState();
     bool patched = (s == DS_PATCHED);
     if (g_mainSwitch)
         ShowWindow(g_mainSwitch, (g_curPage == 0 && !patched) ? SW_SHOW : SW_HIDE);
-    if (g_advSwitch)
-        SetWindowTextW(g_advSwitch, patched ? L"切换到原厂模式" : L"切换到补丁模式");
+    if (g_advSwitch) {
+        SetWindowTextW(g_advSwitch, patched ? L"切换华为VR原厂驱动" : L"切换补丁驱动");
+        ShowWindow(g_advSwitch, (g_curPage == 2) ? SW_SHOW : SW_HIDE);
+    }
     if (g_devHint) {
-        SetWindowTextW(g_devHint, patched
-            ? L"当前为补丁驱动（手动切换、持久生效；已屏蔽原厂旧助手，切回原厂模式即可放回）"
-            : L"当前为原厂驱动（未启用震动修复；点击上方按钮可手动切换到补丁模式）");
+        if (arAct) {
+            SetWindowTextW(g_devHint, patched
+                ? L"当前为补丁驱动（AR 眼镜 SteamVR 3DoF 需保持补丁驱动生效）"
+                : L"当前为原厂驱动（AR 眼镜 SteamVR 3DoF 需要先点击上方按钮切换补丁驱动）");
+        } else {
+            SetWindowTextW(g_devHint, patched
+                ? L"当前为补丁驱动（手动切换、持久生效；已屏蔽原厂旧助手，切回原厂模式即可放回）"
+                : L"当前为原厂驱动（未启用震动修复；点击上方按钮可手动切换到补丁模式）");
+        }
     }
 }
 
@@ -2131,12 +2703,21 @@ static void RefreshRunStateCache(bool force) {
     g_runStateTick = now;
 }
 
+static HWND g_mainHwnd = NULL;
+static void DpCheckDeviceAutoSwitch(HWND h, bool forceCheck);
+
 static void RefreshStatus() {
     RefreshRunStateCache(true);
+    bool arAct = HvIsArGlassesActive(NULL);
+    if (g_mainHwnd) DpCheckDeviceAutoSwitch(g_mainHwnd, false);
     if (g_hStatus) {
         std::wstring t = StatusText();
-        DrvState ds = GetDrvState();
-        t += Fmt(L"驱动模式             : %s\r\n", ds == DS_PATCHED ? L"补丁模式（已内置震动翻译） ✓" : L"原厂驱动");
+        if (arAct) {
+            t += L"驱动模式             : AR 独立 3DoF 驱动 ✓\r\n";
+        } else {
+            DrvState ds = GetDrvState();
+            t += Fmt(L"驱动模式             : %s\r\n", ds == DS_PATCHED ? L"补丁模式（已内置震动翻译） ✓" : L"原厂驱动");
+        }
         t += Fmt(L"桌面模式             : %s\r\n", g_cachedDesk ? L"运行中 ✓" : L"未运行");
         wchar_t cur[8192] = {0};
         GetWindowTextW(g_hStatus, cur, 8191);
@@ -2151,8 +2732,8 @@ static void RefreshStatus() {
     if (g_devHint) {
         std::wstring oxrDir = OpenXrFindHuaweiDir();
         std::wstring hint = oxrDir.empty()
-            ? (L"外置 OnlyLix的OpenXR：未检测到（点「OnlyLix的OpenXR 组件…」可指定目录或下载） ｜ 当前运行时：" + OpenXrActiveSummary())
-            : (L"外置 OnlyLix的OpenXR：已就绪 (" + oxrDir + L") ｜ 当前运行时：" + OpenXrActiveSummary());
+            ? (L"华为 VR OpenXR 组件：未检测到（仅华为 VR 专用，点「华为 VR · OpenXR 组件…」配置） ｜ 当前运行时：" + OpenXrActiveSummary())
+            : (L"华为 VR OpenXR 组件：已就绪 (" + oxrDir + L") ｜ 当前运行时：" + OpenXrActiveSummary());
         SetWindowTextW(g_devHint, hint.c_str());
     }
 }
@@ -2170,21 +2751,22 @@ static HWND Mk(HWND p, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, 
 // ================= 版本号 + 精简更新日志 =================
 static const wchar_t* kClientVer = L"1.6.5";
 static const wchar_t* kChangelog =
-    L"HwVRGlassLite v1.6.5（华为 VR Glass 轻量客户端）\r\n"
+    L"XGlassDesktop v1.6.5（VR / AR 头显轻量客户端）\r\n"
     L"项目主页：https://github.com/fkun1754/HwVRGlassLite\r\n"
     L"\r\n"
     L"v1.6.5 更新摘要：\r\n"
-    L"• 合规驱动架构：不再内置华为私有驱动，自动从本机 Steam 6DoF 驱动或官方助手提取\r\n"
-    L"• 外置 OnlyLix的OpenXR 联动：支持统一 VR 启动入口、自动切换模式与防冲突共存\r\n"
-    L"• 界面与性能升级：现代高 DPI 控件、零闪烁切页缓存、桌面超分最高 3.0×\r\n"
-    L"• 体验与稳定性修复：直连/扩展一键互切、3DoF SteamVR 追踪与唤醒修复、一键诊断日志\r\n"
+    L"• 品牌升级为 XGlassDesktop，支持多品牌 AR 眼镜（RayNeo / XREAL / VITURE / Rokid）与 CV10\r\n"
+    L"• 桌面多配置管理（设备绑定自动切换）、立体纯白与宇宙星空 3D 背景、0° 起调平滑跟随与 3.0× 超分\r\n"
+    L"• Per-Monitor V2 高 DPI 与 2K 自动缩放，界面清晰锐利、零闪烁切页\r\n"
+    L"• 合规驱动架构（不内置私有驱动、自动提取）与外置华为 VR OpenXR 组件防冲突联动\r\n"
+    L"• 体验与稳定性修复：AR 退出桌面自动恢复 2D、直连/扩展一键互切、3DoF SteamVR 修复与诊断导出\r\n"
     L"\r\n"
     L"完整更新说明与历史版本请点击上方「前往 GitHub 查看完整日志」。\r\n";
 
 static BOOL CALLBACK CloseSecondaryProc(HWND w, LPARAM) {
     wchar_t cls[64] = {0};
     GetClassNameW(w, cls, 64);
-    if (_wcsicmp(cls, L"HwVRGlassLitePoseWnd") == 0) DestroyWindow(w);
+    if (_wcsicmp(cls, L"XGlassDesktopPoseWnd") == 0) DestroyWindow(w);
     return TRUE;
 }
 static void CloseSecondaryWindows() { EnumThreadWindows(GetCurrentThreadId(), CloseSecondaryProc, 0); }
@@ -2203,6 +2785,237 @@ static void RestorePoseFactory(std::wstring& r) {
     std::wstring b = ExeDir() + L"\\pose_factory\\huawei_controller_right.json";
     if (FileExists(a) && FileExists(b) && CopyTo(a, PoseJsonPath(true)) && CopyTo(b, PoseJsonPath(false)))
         r += L"  已还原手柄渲染模型（工厂原件）\n";
+}
+
+struct DpBindDevice {
+    std::wstring id;
+    std::wstring label;
+};
+
+static std::wstring SanitizeBindTokenUpper(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = (wchar_t)towupper(s[i]);
+        if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'_') {
+            out.push_back(c);
+        } else if (c == L'-' || c == L'&') {
+            if (!out.empty() && out.back() != L'_') out.push_back(L'_');
+        }
+    }
+    while (!out.empty() && out.back() == L'_') out.pop_back();
+    return out;
+}
+
+static std::wstring ExtractHidInstanceSegment(const std::wstring& devPath) {
+    // 典型格式：\\?\hid#vid_xxxx&pid_yyyy&mi_zz#7&1a2b3c4d&0&0000#{guid}
+    size_t h1 = devPath.find(L'#');
+    if (h1 == std::wstring::npos) return L"";
+    size_t h2 = devPath.find(L'#', h1 + 1);
+    if (h2 == std::wstring::npos) return L"";
+    size_t h3 = devPath.find(L'#', h2 + 1);
+    std::wstring seg = (h3 == std::wstring::npos) ? devPath.substr(h2 + 1) : devPath.substr(h2 + 1, h3 - h2 - 1);
+    // 去掉末尾类似 &0&0000 的接口索引段，保留稳定实例前缀
+    size_t a1 = seg.find(L'&');
+    if (a1 != std::wstring::npos) {
+        size_t a2 = seg.find(L'&', a1 + 1);
+        if (a2 != std::wstring::npos) seg = seg.substr(0, a2);
+    }
+    return SanitizeBindTokenUpper(seg);
+}
+
+static std::wstring QueryUsbParentInstanceToken(DWORD devInst) {
+    typedef DWORD (WINAPI *PFN_CM_Get_Parent)(DWORD*, DWORD, ULONG);
+    typedef DWORD (WINAPI *PFN_CM_Get_Device_IDW)(DWORD, PWSTR, ULONG, ULONG);
+    static HMODULE hCfg = NULL;
+    static PFN_CM_Get_Parent fnParent = NULL;
+    static PFN_CM_Get_Device_IDW fnGetId = NULL;
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        hCfg = LoadLibraryW(L"cfgmgr32.dll");
+        if (hCfg) {
+            fnParent = (PFN_CM_Get_Parent)GetProcAddress(hCfg, "CM_Get_Parent");
+            fnGetId  = (PFN_CM_Get_Device_IDW)GetProcAddress(hCfg, "CM_Get_Device_IDW");
+        }
+    }
+    if (!fnParent || !fnGetId || !devInst) return L"";
+    DWORD cur = devInst;
+    for (int hop = 0; hop < 4; hop++) {
+        DWORD par = 0;
+        if (fnParent(&par, cur, 0) != 0 || !par) break;
+        cur = par;
+        wchar_t idBuf[512] = {0};
+        if (fnGetId(cur, idBuf, 511, 0) == 0) {
+            std::wstring up = arglasses::ToUpperW(idBuf);
+            if (up.rfind(L"USB\\VID_", 0) == 0 && up.find(L"&MI_") == std::wstring::npos) {
+                size_t sl = up.find_last_of(L'\\');
+                if (sl != std::wstring::npos && sl + 1 < up.size()) {
+                    return SanitizeBindTokenUpper(up.substr(sl + 1));
+                }
+            }
+        }
+    }
+    return L"";
+}
+
+static std::wstring ReadHidSerialClean(const wchar_t* devPath) {
+    HANDLE hf = CreateFileW(devPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return L"";
+    wchar_t sbuf[256] = {0};
+    BOOL ok = HidD_GetSerialNumberString(hf, sbuf, sizeof(sbuf));
+    CloseHandle(hf);
+    if (!ok || !sbuf[0]) return L"";
+    return SanitizeBindTokenUpper(sbuf);
+}
+
+static std::wstring MakeLabelWithSerialTail(const std::wstring& baseName, const std::wstring& cleanSerial) {
+    if (cleanSerial.empty()) return baseName;
+    std::wstring tail = (cleanSerial.size() > 4) ? cleanSerial.substr(cleanSerial.size() - 4) : cleanSerial;
+    return baseName + L" (" + tail + L")";
+}
+
+static std::vector<DpBindDevice> EnumConnectedBindDevices() {
+    struct ArCand {
+        int brandOrder = 99;
+        uint16_t vid = 0, pid = 0;
+        bool hasSerial = false;
+        DpBindDevice dev;
+    };
+    std::vector<ArCand> arCands;
+    bool hasCv10Hmd = false;
+    DpBindDevice cv10HmdDev;
+    bool hasCv10Six = false;
+    DpBindDevice cv10SixDev;
+
+    GUID hidGuid;
+    HidD_GetHidGuid(&hidGuid);
+    HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set != INVALID_HANDLE_VALUE) {
+        SP_DEVICE_INTERFACE_DATA ifd;
+        ZeroMemory(&ifd, sizeof(ifd));
+        ifd.cbSize = sizeof(ifd);
+        for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &hidGuid, i, &ifd); ++i) {
+            DWORD req = 0;
+            SetupDiGetDeviceInterfaceDetailW(set, &ifd, NULL, 0, &req, NULL);
+            if (req < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+            std::vector<BYTE> buf(req, 0);
+            auto* det = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+            det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            SP_DEVINFO_DATA devData;
+            ZeroMemory(&devData, sizeof(devData));
+            devData.cbSize = sizeof(devData);
+            if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, req, NULL, &devData)) continue;
+
+            std::wstring upPath = arglasses::ToUpperW(det->DevicePath);
+            uint16_t vid = 0, pid = 0;
+            if (!arglasses::ParseHex4After(upPath, L"VID_", &vid) ||
+                !arglasses::ParseHex4After(upPath, L"PID_", &pid)) {
+                continue;
+            }
+
+            arglasses::DeviceInfo arInfo{};
+            if (arglasses::MatchKnownArVidPid(vid, pid, &arInfo)) {
+                std::wstring serial = ReadHidSerialClean(det->DevicePath);
+                bool hasSer = !serial.empty();
+                std::wstring uniq = serial;
+                if (uniq.empty()) uniq = QueryUsbParentInstanceToken(devData.DevInst);
+                if (uniq.empty()) uniq = ExtractHidInstanceSegment(upPath);
+                if (uniq.empty()) uniq = L"DEFAULT";
+
+                wchar_t prefix[32];
+                swprintf(prefix, 32, L"ar:%04X_%04X_", (unsigned)vid, (unsigned)pid);
+                std::wstring devId = std::wstring(prefix) + uniq;
+                std::wstring baseName = (arInfo.displayNameW && arInfo.displayNameW[0])
+                    ? std::wstring(arInfo.displayNameW) : L"AR 眼镜";
+                std::wstring devLabel = hasSer ? MakeLabelWithSerialTail(baseName, serial) : baseName;
+
+                bool dup = false;
+                for (size_t k = 0; k < arCands.size(); k++) {
+                    if (_wcsicmp(arCands[k].dev.id.c_str(), devId.c_str()) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    ArCand c;
+                    c.brandOrder = (int)arInfo.brand;
+                    c.vid = vid; c.pid = pid;
+                    c.hasSerial = hasSer;
+                    c.dev.id = devId;
+                    c.dev.label = devLabel;
+                    arCands.push_back(c);
+                }
+                continue;
+            }
+
+            // 华为 VR Glass (CV10)：优先匹配头显本体 PID 0x1092，其次 6DoF 接口 PID 0x3A09
+            if (vid == 0x12D1 && (pid == 0x1092 || pid == 0x3A09)) {
+                std::wstring serial = ReadHidSerialClean(det->DevicePath);
+                bool hasSer = !serial.empty();
+                std::wstring uniq = hasSer ? serial : L"DEFAULT";
+                wchar_t idBuf[64];
+                swprintf(idBuf, 64, L"cv10:%04X_", (unsigned)pid);
+                DpBindDevice d;
+                d.id = std::wstring(idBuf) + uniq;
+                d.label = MakeLabelWithSerialTail(L"HUAWEI VR Glass (CV10)", serial);
+                if (pid == 0x1092) {
+                    if (!hasCv10Hmd || (hasSer && cv10HmdDev.id.find(L"_DEFAULT") != std::wstring::npos)) {
+                        hasCv10Hmd = true;
+                        cv10HmdDev = d;
+                    }
+                } else {
+                    if (!hasCv10Six || (hasSer && cv10SixDev.id.find(L"_DEFAULT") != std::wstring::npos)) {
+                        hasCv10Six = true;
+                        cv10SixDev = d;
+                    }
+                }
+            }
+        }
+        SetupDiDestroyDeviceInfoList(set);
+    }
+
+    // 若同款 (VID, PID) 已有带真实序列号的条目，过滤掉同型号无序列号的附属接口回退项
+    std::vector<ArCand> filteredAr;
+    for (size_t i = 0; i < arCands.size(); i++) {
+        if (!arCands[i].hasSerial) {
+            bool hasBetter = false;
+            for (size_t j = 0; j < arCands.size(); j++) {
+                if (arCands[j].hasSerial && arCands[j].vid == arCands[i].vid && arCands[j].pid == arCands[i].pid) {
+                    hasBetter = true; break;
+                }
+            }
+            if (hasBetter) continue;
+        }
+        filteredAr.push_back(arCands[i]);
+    }
+    std::sort(filteredAr.begin(), filteredAr.end(), [](const ArCand& a, const ArCand& b) {
+        if (a.brandOrder != b.brandOrder) return a.brandOrder < b.brandOrder;
+        return a.dev.id < b.dev.id;
+    });
+
+    std::vector<DpBindDevice> out;
+    for (size_t i = 0; i < filteredAr.size(); i++) out.push_back(filteredAr[i].dev);
+
+    // 仅在有 CV10 HID 或 CV10 监视器/扩展显示时追加 CV10 设备（确保单台 6DoF CV10 只显示 1 项）
+    if (hasCv10Hmd) {
+        out.push_back(cv10HmdDev);
+    } else if (hasCv10Six) {
+        out.push_back(cv10SixDev);
+    } else if (HvFindGlassesDisplay() || HasHmdDisplay()) {
+        DpBindDevice d;
+        d.id = L"cv10:default";
+        d.label = L"HUAWEI VR Glass (CV10)";
+        out.push_back(d);
+    }
+    return out;
+}
+
+static std::wstring GetConnectedDeviceBindKey() {
+    std::vector<DpBindDevice> devs = EnumConnectedBindDevices();
+    return devs.empty() ? L"" : devs[0].id;
+}
+
+static bool HasAnyGlassesConnected() {
+    return !EnumConnectedBindDevices().empty();
 }
 
 #include "deskpanel.h"
@@ -2269,13 +3082,14 @@ static bool g_wasOpenXrRunning = false;
 static bool g_exitingClient = false;
 
 static bool LaunchDesktopModeProcess(std::wstring& errOut) {
+    if (g_mainHwnd) DpCheckDeviceAutoSwitch(g_mainHwnd, true);
     std::wstring note;
     if (!HvEnsureGlassesDisplay(note)) {
         errOut = note.empty() ? L"眼镜屏未能切回扩展模式" : note;
         return false;
     }
     std::wstring dir = ExeDir() + L"\\desktop-mode";
-    std::wstring exe = dir + L"\\HwVRDesktop.exe";
+    std::wstring exe = dir + L"\\DesktopMode.exe";
     if (!FileExists(exe)) {
         errOut = L"未找到桌面模式程序：" + exe;
         return false;
@@ -2334,7 +3148,6 @@ static void SwitchPage(HWND h, int page) {
 
     // Page 0: 首页
     if (g_btnStart)     ShowWindow(g_btnStart, p0);
-    if (g_btnStartDrop) ShowWindow(g_btnStartDrop, p0);
     if (g_btnDesktop)   ShowWindow(g_btnDesktop, p0);
     if (g_btnRefresh)   ShowWindow(g_btnRefresh, p0);
     if (g_hStatus)      ShowWindow(g_hStatus, p0);
@@ -2367,12 +3180,15 @@ static void SwitchPage(HWND h, int page) {
     if (g_btnOxr)      ShowWindow(g_btnOxr, p2);
     if (g_lblAmdVr)    ShowWindow(g_lblAmdVr, p2);
     if (g_cbAmdVr)     ShowWindow(g_cbAmdVr, p2);
+    if (g_lblVrLaunch) ShowWindow(g_lblVrLaunch, p2);
+    if (g_cbVrLaunch)  ShowWindow(g_cbVrLaunch, p2);
     if (g_devHint)     ShowWindow(g_devHint, p2);
     if (g_devLog)      ShowWindow(g_devLog, p2);
 
     // Page 3: 设置与关于
-    if (g_chkAutoDesk)  ShowWindow(g_chkAutoDesk, p3);
-    if (g_chkAutoBoot)  ShowWindow(g_chkAutoBoot, p3);
+    if (g_chkAutoDesk)     ShowWindow(g_chkAutoDesk, p3);
+    if (g_chkAutoBoot)     ShowWindow(g_chkAutoBoot, p3);
+    if (g_chkKeepDeskDisc) ShowWindow(g_chkKeepDeskDisc, p3);
     for (int i = 0; i < 3; i++) if (g_themeRadio[i]) ShowWindow(g_themeRadio[i], p3);
     if (g_btnCheckUpd)  ShowWindow(g_btnCheckUpd, p3);
     if (g_btnGithubLog) ShowWindow(g_btnGithubLog, p3);
@@ -2386,60 +3202,60 @@ static void SwitchPage(HWND h, int page) {
 static void LayoutChildren(HWND h) {
     RECT rc; GetClientRect(h, &rc);
     int W = rc.right, H = rc.bottom;
-    const int contentX = kNavWidth + 18;
-    const int contentW = W - kNavWidth - 36;
-    const int inP = 16;
+    const int navW = NavW();
+    const int contentX = navW + S(18);
+    const int contentW = W - navW - S(36);
+    const int inP = S(16);
 
     // 左侧导航栏按钮
     for (int i = 0; i < 4; i++) {
-        if (g_navBtns[i]) SetWindowPos(g_navBtns[i], NULL, 0, 86 + i * 46, kNavWidth, 40, SWP_NOZORDER);
+        if (g_navBtns[i]) SetWindowPos(g_navBtns[i], NULL, 0, S(86 + i * 46), navW, S(40), SWP_NOZORDER);
     }
 
     // Page 0: 首页（快速启动 + 眼镜视角截屏/录屏 + 设备与运行状态）
     {
-        int c1Y = 70, c1H = 104;
-        int ax = contentX + inP, ay = c1Y + 48;
-        if (g_btnStart)     { SetWindowPos(g_btnStart,     NULL, ax, ay, 210, 36, SWP_NOZORDER); ax += 210; }
-        if (g_btnStartDrop) { SetWindowPos(g_btnStartDrop, NULL, ax, ay,  32, 36, SWP_NOZORDER); ax += 44;  }
-        if (g_btnDesktop)   { SetWindowPos(g_btnDesktop,   NULL, ax, ay, 144, 36, SWP_NOZORDER); ax += 156; }
+        int c1Y = S(70), c1H = S(104);
+        int ax = contentX + inP, ay = c1Y + S(48);
+        if (g_btnStart)   { SetWindowPos(g_btnStart,   NULL, ax, ay, S(242), S(36), SWP_NOZORDER); ax += S(254); }
+        if (g_btnDesktop) { SetWindowPos(g_btnDesktop, NULL, ax, ay, S(148), S(36), SWP_NOZORDER); ax += S(160); }
         if (g_mainSwitch) {
             int swW = contentX + contentW - inP - ax;
-            if (swW < 120) swW = 120;
-            SetWindowPos(g_mainSwitch, NULL, contentX + contentW - inP - swW, ay, swW, 36, SWP_NOZORDER);
+            if (swW < S(120)) swW = S(120);
+            SetWindowPos(g_mainSwitch, NULL, contentX + contentW - inP - swW, ay, swW, S(36), SWP_NOZORDER);
         }
 
-        int cCapY = c1Y + c1H + 12, cCapH = 152;
+        int cCapY = c1Y + c1H + S(12), cCapH = S(152);
         int cx = contentX + inP, innerW = contentW - inP * 2;
-        int r1y = cCapY + 44;
-        int colW = (innerW - 16) / 3;
-        if (g_capLblView)  SetWindowPos(g_capLblView,  NULL, cx,                r1y + 4, 42, 20, SWP_NOZORDER);
-        if (g_cbCapView)   SetWindowPos(g_cbCapView,   NULL, cx + 44,           r1y,     colW - 48, 160, SWP_NOZORDER);
-        if (g_capLblAsp)   SetWindowPos(g_capLblAsp,   NULL, cx + colW + 8,     r1y + 4, 42, 20, SWP_NOZORDER);
-        if (g_cbCapAspect) SetWindowPos(g_cbCapAspect, NULL, cx + colW + 52,    r1y,     colW - 48, 160, SWP_NOZORDER);
-        if (g_capLblQual)  SetWindowPos(g_capLblQual,  NULL, cx + colW * 2 + 16, r1y + 4, 42, 20, SWP_NOZORDER);
-        if (g_cbCapQual)   SetWindowPos(g_cbCapQual,   NULL, cx + colW * 2 + 60, r1y,     innerW - (colW * 2 + 60), 160, SWP_NOZORDER);
+        int r1y = cCapY + S(44);
+        int colW = (innerW - S(16)) / 3;
+        if (g_capLblView)  SetWindowPos(g_capLblView,  NULL, cx,                      r1y + S(4), S(42), S(20), SWP_NOZORDER);
+        if (g_cbCapView)   SetWindowPos(g_cbCapView,   NULL, cx + S(44),              r1y,        colW - S(48), S(160), SWP_NOZORDER);
+        if (g_capLblAsp)   SetWindowPos(g_capLblAsp,   NULL, cx + colW + S(8),        r1y + S(4), S(42), S(20), SWP_NOZORDER);
+        if (g_cbCapAspect) SetWindowPos(g_cbCapAspect, NULL, cx + colW + S(52),       r1y,        colW - S(48), S(160), SWP_NOZORDER);
+        if (g_capLblQual)  SetWindowPos(g_capLblQual,  NULL, cx + colW * 2 + S(16),   r1y + S(4), S(42), S(20), SWP_NOZORDER);
+        if (g_cbCapQual)   SetWindowPos(g_cbCapQual,   NULL, cx + colW * 2 + S(60),   r1y,        innerW - (colW * 2 + S(60)), S(160), SWP_NOZORDER);
 
-        int r2y = cCapY + 78;
-        int openW = 88, browseW = 98;
-        int edW = innerW - 44 - browseW - openW - 16;
-        if (edW < 140) edW = 140;
-        if (g_capLblDir)    SetWindowPos(g_capLblDir,    NULL, cx,                      r2y + 4, 42, 20, SWP_NOZORDER);
-        if (g_edCapDir)     SetWindowPos(g_edCapDir,     NULL, cx + 44,                 r2y + 1, edW, 24, SWP_NOZORDER);
-        if (g_btnCapBrowse) SetWindowPos(g_btnCapBrowse, NULL, cx + 44 + edW + 8,       r2y,     browseW, 26, SWP_NOZORDER);
-        if (g_btnCapOpen)   SetWindowPos(g_btnCapOpen,   NULL, cx + 44 + edW + browseW + 16, r2y, openW, 26, SWP_NOZORDER);
+        int r2y = cCapY + S(78);
+        int openW = S(88), browseW = S(98);
+        int edW = innerW - S(44) - browseW - openW - S(16);
+        if (edW < S(140)) edW = S(140);
+        if (g_capLblDir)    SetWindowPos(g_capLblDir,    NULL, cx,                          r2y + S(4), S(42), S(20), SWP_NOZORDER);
+        if (g_edCapDir)     SetWindowPos(g_edCapDir,     NULL, cx + S(44),                  r2y + S(1), edW, S(24), SWP_NOZORDER);
+        if (g_btnCapBrowse) SetWindowPos(g_btnCapBrowse, NULL, cx + S(44) + edW + S(8),     r2y,        browseW, S(26), SWP_NOZORDER);
+        if (g_btnCapOpen)   SetWindowPos(g_btnCapOpen,   NULL, cx + S(44) + edW + browseW + S(16), r2y, openW, S(26), SWP_NOZORDER);
 
-        int r3y = cCapY + 112;
-        if (g_btnCapShot) SetWindowPos(g_btnCapShot, NULL, cx,       r3y, 106, 30, SWP_NOZORDER);
-        if (g_btnCapRec)  SetWindowPos(g_btnCapRec,  NULL, cx + 114, r3y, 148, 30, SWP_NOZORDER);
-        if (g_capLblAud)  SetWindowPos(g_capLblAud,  NULL, cx + 272, r3y + 6, 42, 20, SWP_NOZORDER);
-        if (g_cbCapAudio) SetWindowPos(g_cbCapAudio, NULL, cx + 316, r3y + 2, 180, 160, SWP_NOZORDER);
-        if (g_capHint)    SetWindowPos(g_capHint,    NULL, cx + 506, r3y + 6, (innerW > 506 ? innerW - 506 : 0), 20, SWP_NOZORDER);
+        int r3y = cCapY + S(112);
+        if (g_btnCapShot) SetWindowPos(g_btnCapShot, NULL, cx,          r3y,        S(106), S(30), SWP_NOZORDER);
+        if (g_btnCapRec)  SetWindowPos(g_btnCapRec,  NULL, cx + S(114), r3y,        S(148), S(30), SWP_NOZORDER);
+        if (g_capLblAud)  SetWindowPos(g_capLblAud,  NULL, cx + S(272), r3y + S(6), S(42),  S(20), SWP_NOZORDER);
+        if (g_cbCapAudio) SetWindowPos(g_cbCapAudio, NULL, cx + S(316), r3y + S(2), S(180), S(160), SWP_NOZORDER);
+        if (g_capHint)    SetWindowPos(g_capHint,    NULL, cx + S(506), r3y + S(6), (innerW > S(506) ? innerW - S(506) : 0), S(20), SWP_NOZORDER);
 
-        int c2Y = cCapY + cCapH + 12;
-        int c2H = H - c2Y - 46;
-        if (c2H < 150) c2H = 150;
-        if (g_btnRefresh) SetWindowPos(g_btnRefresh, NULL, contentX + contentW - inP - 94, c2Y + 6, 94, 26, SWP_NOZORDER);
-        if (g_hStatus)    SetWindowPos(g_hStatus, NULL, contentX + inP, c2Y + 46, contentW - inP * 2, c2H - 56, SWP_NOZORDER);
+        int c2Y = cCapY + cCapH + S(12);
+        int c2H = H - c2Y - S(46);
+        if (c2H < S(150)) c2H = S(150);
+        if (g_btnRefresh) SetWindowPos(g_btnRefresh, NULL, contentX + contentW - inP - S(94), c2Y + S(6), S(94), S(26), SWP_NOZORDER);
+        if (g_hStatus)    SetWindowPos(g_hStatus, NULL, contentX + inP, c2Y + S(46), contentW - inP * 2, c2H - S(56), SWP_NOZORDER);
     }
 
     // Page 1: 桌面投屏
@@ -2447,48 +3263,53 @@ static void LayoutChildren(HWND h) {
 
     // Page 2: 设备与驱动
     {
-        int c1Y = 70, c1H = 196;
+        int c1Y = S(70), c1H = S(230);
         int ax = contentX + inP, innerW = contentW - inP * 2;
-        int r1y = c1Y + 46, r2y = c1Y + 90;
-        if (g_advSwitch)   SetWindowPos(g_advSwitch,   NULL, ax,       r1y, 166, 34, SWP_NOZORDER);
-        if (g_btnVrMode)   SetWindowPos(g_btnVrMode,   NULL, ax + 176, r1y, 264, 34, SWP_NOZORDER);
-        if (g_btnCf20Pair) SetWindowPos(g_btnCf20Pair, NULL, ax + 450, r1y, 178, 34, SWP_NOZORDER);
-        if (g_btnPose)     SetWindowPos(g_btnPose,     NULL, ax,       r2y, 200, 34, SWP_NOZORDER);
-        if (g_btnDiag)     SetWindowPos(g_btnDiag,     NULL, ax + 210, r2y, 160, 34, SWP_NOZORDER);
-        if (g_btnOxr)      SetWindowPos(g_btnOxr,      NULL, ax + 380, r2y, 220, 34, SWP_NOZORDER);
+        int r1y = c1Y + S(46), r2y = c1Y + S(90);
+        if (g_advSwitch)   SetWindowPos(g_advSwitch,   NULL, ax,          r1y, S(186), S(34), SWP_NOZORDER);
+        if (g_btnVrMode)   SetWindowPos(g_btnVrMode,   NULL, ax + S(196), r1y, S(246), S(34), SWP_NOZORDER);
+        if (g_btnCf20Pair) SetWindowPos(g_btnCf20Pair, NULL, ax + S(452), r1y, S(174), S(34), SWP_NOZORDER);
+        if (g_btnPose)     SetWindowPos(g_btnPose,     NULL, ax,          r2y, S(200), S(34), SWP_NOZORDER);
+        if (g_btnDiag)     SetWindowPos(g_btnDiag,     NULL, ax + S(210), r2y, S(160), S(34), SWP_NOZORDER);
+        if (g_btnOxr)      SetWindowPos(g_btnOxr,      NULL, ax + S(380), r2y, S(246), S(34), SWP_NOZORDER);
 
-        int r3y = c1Y + 134;
-        if (g_lblAmdVr) SetWindowPos(g_lblAmdVr, NULL, ax,       r3y + 4, 196, 22, SWP_NOZORDER);
-        if (g_cbAmdVr)  SetWindowPos(g_cbAmdVr,  NULL, ax + 200, r3y,     innerW - 200, 140, SWP_NOZORDER);
+        int r3y = c1Y + S(134);
+        if (g_lblAmdVr) SetWindowPos(g_lblAmdVr, NULL, ax,          r3y + S(4), S(196), S(22), SWP_NOZORDER);
+        if (g_cbAmdVr)  SetWindowPos(g_cbAmdVr,  NULL, ax + S(200), r3y,        innerW - S(200), S(140), SWP_NOZORDER);
 
-        if (g_devHint)  SetWindowPos(g_devHint,  NULL, ax,       c1Y + 168, innerW, 20, SWP_NOZORDER);
+        int r4y = c1Y + S(168);
+        if (g_lblVrLaunch) SetWindowPos(g_lblVrLaunch, NULL, ax,          r4y + S(4), S(196), S(22), SWP_NOZORDER);
+        if (g_cbVrLaunch)  SetWindowPos(g_cbVrLaunch,  NULL, ax + S(200), r4y,        innerW - S(200), S(140), SWP_NOZORDER);
 
-        int c2Y = c1Y + c1H + 14;
-        int c2H = H - c2Y - 46;
-        if (c2H < 120) c2H = 120;
-        if (g_devLog) SetWindowPos(g_devLog, NULL, contentX + inP, c2Y + 48, contentW - inP * 2, c2H - 60, SWP_NOZORDER);
+        if (g_devHint)  SetWindowPos(g_devHint,  NULL, ax, c1Y + S(202), innerW, S(20), SWP_NOZORDER);
+
+        int c2Y = c1Y + c1H + S(14);
+        int c2H = H - c2Y - S(46);
+        if (c2H < S(110)) c2H = S(110);
+        if (g_devLog) SetWindowPos(g_devLog, NULL, contentX + inP, c2Y + S(48), contentW - inP * 2, c2H - S(60), SWP_NOZORDER);
     }
 
     // Page 3: 设置与关于
     {
-        int c1Y = 70, c1H = 132;
+        int c1Y = S(70), c1H = S(162);
         int ax = contentX + inP, innerW = contentW - inP * 2;
-        if (g_chkAutoDesk) SetWindowPos(g_chkAutoDesk, NULL, ax,       c1Y + 50, 246, 24, SWP_NOZORDER);
-        if (g_chkAutoBoot) SetWindowPos(g_chkAutoBoot, NULL, ax + 260, c1Y + 50, 270, 24, SWP_NOZORDER);
+        if (g_chkAutoDesk)     SetWindowPos(g_chkAutoDesk,     NULL, ax,          c1Y + S(48), S(246), S(24), SWP_NOZORDER);
+        if (g_chkAutoBoot)     SetWindowPos(g_chkAutoBoot,     NULL, ax + S(260), c1Y + S(48), S(270), S(24), SWP_NOZORDER);
+        if (g_chkKeepDeskDisc) SetWindowPos(g_chkKeepDeskDisc, NULL, ax,          c1Y + S(80), innerW, S(24), SWP_NOZORDER);
         for (int i = 0; i < 3; i++) if (g_themeRadio[i])
-            SetWindowPos(g_themeRadio[i], NULL, ax + i * 165, c1Y + 86, 155, 24, SWP_NOZORDER);
+            SetWindowPos(g_themeRadio[i], NULL, ax + S(i * 165), c1Y + S(116), S(155), S(24), SWP_NOZORDER);
 
-        int c2Y = c1Y + c1H + 14;
-        int c2H = H - c2Y - 46;
-        if (c2H < 180) c2H = 180;
-        if (g_btnCheckUpd)  SetWindowPos(g_btnCheckUpd,  NULL, ax,       c2Y + 48, 120, 32, SWP_NOZORDER);
-        if (g_btnGithubLog) SetWindowPos(g_btnGithubLog, NULL, ax + 132, c2Y + 48, 226, 32, SWP_NOZORDER);
-        if (g_lblUpdStatus) SetWindowPos(g_lblUpdStatus, NULL, ax + 370, c2Y + 55, (innerW > 370 ? innerW - 370 : 0), 22, SWP_NOZORDER);
-        if (g_aboutEdit)    SetWindowPos(g_aboutEdit,    NULL, contentX + inP, c2Y + 90, innerW, c2H - 102, SWP_NOZORDER);
+        int c2Y = c1Y + c1H + S(14);
+        int c2H = H - c2Y - S(46);
+        if (c2H < S(150)) c2H = S(150);
+        if (g_btnCheckUpd)  SetWindowPos(g_btnCheckUpd,  NULL, ax,          c2Y + S(48), S(120), S(32), SWP_NOZORDER);
+        if (g_btnGithubLog) SetWindowPos(g_btnGithubLog, NULL, ax + S(132), c2Y + S(48), S(226), S(32), SWP_NOZORDER);
+        if (g_lblUpdStatus) SetWindowPos(g_lblUpdStatus, NULL, ax + S(370), c2Y + S(55), (innerW > S(370) ? innerW - S(370) : 0), S(22), SWP_NOZORDER);
+        if (g_aboutEdit)    SetWindowPos(g_aboutEdit,    NULL, contentX + inP, c2Y + S(90), innerW, c2H - S(102), SWP_NOZORDER);
     }
 
     // 底部状态栏
-    if (g_hMsg) SetWindowPos(g_hMsg, NULL, contentX, H - 32, contentW, 22, SWP_NOZORDER);
+    if (g_hMsg) SetWindowPos(g_hMsg, NULL, contentX, H - S(32), contentW, S(22), SWP_NOZORDER);
     InvalidateRect(h, NULL, FALSE);
 }
 
@@ -2497,10 +3318,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (tr != -1) return tr;
     switch (m) {
     case WM_CREATE: {
+        g_mainHwnd = h;
+        UpdateUiScale(h);
         EnsureFonts();
         ApplyWindowTheme(h);
 
-        // 补丁模式下启动自动确保震动为翻译模式
+        // 补丁模式下启动自动确保震动为翻译模式，并自愈缺失/空壳 cam_patch.ini
+        EnsureCamPatchIni();
         if (GetDrvState() == DS_PATCHED && ReadIni().mode != 2) {
             std::wstring err;
             WriteIni(2, err);
@@ -2513,7 +3337,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
         // Page 0: 首页
         g_btnStart     = Mk(h, L"BUTTON", L"启动 VR 模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START, g_fontBold);
-        g_btnStartDrop = Mk(h, L"BUTTON", L"▾",            BS_PUSHBUTTON, 0, 0, 10, 10, IDC_START_DROP, g_fontBold);
         g_btnDesktop   = Mk(h, L"BUTTON", L"启动桌面模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DESKTOP, g_fontBold);
         g_mainSwitch   = Mk(h, L"BUTTON", L"切换到补丁模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_MAIN_SWITCH, g_fontBold);
         g_btnRefresh   = Mk(h, L"BUTTON", L"刷新状态", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_REFRESH, g_fontUi);
@@ -2565,28 +3388,36 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
 
         // Page 2: 设备与驱动
-        g_advSwitch   = Mk(h, L"BUTTON", L"切换到原厂模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_SWITCH, g_fontBold);
+        g_advSwitch   = Mk(h, L"BUTTON", L"切换华为VR原厂驱动", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_SWITCH, g_fontBold);
         g_btnVrMode   = Mk(h, L"BUTTON", HvFindGlassesDisplay() ? L"切换为直连模式" : L"切换为扩展模式", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_VRMODE, g_fontBold);
         g_btnCf20Pair = Mk(h, L"BUTTON", L"3DoF 手柄手动配对…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_DP_CF20PAIR, g_fontUi);
         g_btnPose     = Mk(h, L"BUTTON", L"手柄姿态微调（旋转）…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_POSE, g_fontUi);
         g_btnDiag     = Mk(h, L"BUTTON", L"导出诊断日志…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_DIAG, g_fontBold);
-        g_btnOxr      = Mk(h, L"BUTTON", L"OnlyLix的OpenXR 组件…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_OXR, g_fontUi);
+        g_btnOxr      = Mk(h, L"BUTTON", L"华为 VR · OpenXR 组件…", BS_PUSHBUTTON, 0, 0, 10, 10, IDC_ADV_OXR, g_fontUi);
         g_lblAmdVr    = Mk(h, L"STATIC", L"SteamVR 非 N 卡兼容模式:", SS_LEFT, 0, 0, 10, 10, IDC_AMDVR_LBL, g_fontUi);
         g_cbAmdVr     = Mk(h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 10, 10, IDC_AMDVR_MODE, g_fontUi);
         SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案 A：扩展模式（默认，稳定兼容 A 卡/核显）");
         SendMessageW(g_cbAmdVr, CB_ADDSTRING, 0, (LPARAM)L"方案 B：实验性原生直连（性能更优，尝试 A 卡直连）");
         SendMessageW(g_cbAmdVr, CB_SETCURSEL, GetAmdVrMode(), 0);
+        g_lblVrLaunch = Mk(h, L"STATIC", L"默认 VR 启动方式:", SS_LEFT, 0, 0, 10, 10, IDC_DEV_VRLAUNCH_LBL, g_fontUi);
+        g_cbVrLaunch  = Mk(h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 10, 10, IDC_DEV_VRLAUNCH_MODE, g_fontUi);
+        SendMessageW(g_cbVrLaunch, CB_ADDSTRING, 0, (LPARAM)L"SteamVR（通用，支持华为 VR 与 AR 眼镜）");
+        SendMessageW(g_cbVrLaunch, CB_ADDSTRING, 0, (LPARAM)L"OnlyLix的OpenXR（仅适用于华为 VR 眼镜）");
+        SendMessageW(g_cbVrLaunch, CB_SETCURSEL, (ReadVrLaunchMode() == 2) ? 1 : 0, 0);
         g_devHint     = Mk(h, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, IDC_DEV_HINT, g_fontSub);
-        g_devLog      = Mk(h, L"EDIT",   L"提示：点击上方按钮执行驱动切换、OnlyLix的OpenXR 管理或直连/扩展显示模式切换，操作结果将在此处显示。",
+        g_devLog      = Mk(h, L"EDIT",   L"提示：点击上方按钮执行驱动切换、华为 VR OpenXR 组件管理或直连/扩展显示模式切换，操作结果将在此处显示。\r\n说明：OnlyLix 的 OpenXR 组件仅适用于华为 VR（Huawei VR Glass）眼镜，多品牌 AR 眼镜请直接使用 SteamVR 模式。\r\n提示：SteamVR 将以管理员身份启动（确保头显内可正常操作窗口；如同时使用 Quest 助手/串流工具，请同样以管理员身份运行即可正常启动）。",
                          ES_MULTILINE | ES_READONLY | WS_VSCROLL, 0, 0, 10, 10, IDC_DEV_LOG, NULL);
         SendMessageW(g_devLog, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
 
         // Page 3: 设置与关于
         g_chkAutoDesk = Mk(h, L"BUTTON", L"桌面模式跟随客户端开启", BS_AUTOCHECKBOX, 0, 0, 10, 10, IDC_AUTOSTART_DESK, g_fontUi);
         g_chkAutoBoot = Mk(h, L"BUTTON", L"开机自启（最小化到托盘）", BS_AUTOCHECKBOX, 0, 0, 10, 10, IDC_AUTOSTART_BOOT, g_fontUi);
+        g_chkKeepDeskDisc = Mk(h, L"BUTTON", L"眼镜断连时保持桌面模式运行（不勾选则断连 15 秒后自动关闭）", BS_AUTOCHECKBOX, 0, 0, 10, 10, IDC_KEEP_DESK_DISC, g_fontUi);
         if (GetBootAutostart()) SendMessageW(g_chkAutoBoot, BM_SETCHECK, BST_CHECKED, 0);
         if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str()))
             SendMessageW(g_chkAutoDesk, BM_SETCHECK, BST_CHECKED, 0);
+        if (GetPrivateProfileIntW(L"general", L"keep_desk_on_disconnect", 0, ClientIni().c_str()))
+            SendMessageW(g_chkKeepDeskDisc, BM_SETCHECK, BST_CHECKED, 0);
         const wchar_t* tn[3] = { L"外观：跟随系统", L"外观：浅色", L"外观：深色" };
         for (int i = 0; i < 3; i++)
             g_themeRadio[i] = Mk(h, L"BUTTON", tn[i], BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0),
@@ -2604,6 +3435,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         UiApplyModernControls(h, g_dark);
         LayoutChildren(h);
         SwitchPage(h, 0);
+        DpCheckDeviceAutoSwitch(h, true);
         RefreshStatus();
         UpdateModeButtons();
         SetTimer(h, IDC_TIMER, 3000, NULL);
@@ -2624,46 +3456,47 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HGDIOBJ oldBmp = SelectObject(dc, memBmp);
 
         FillRect(dc, &rc, g_brBg ? g_brBg : (HBRUSH)(COLOR_WINDOW + 1));
-        const int contentX = kNavWidth + 18;
-        const int contentW = W - kNavWidth - 36;
+        const int navW = NavW();
+        const int contentX = navW + S(18);
+        const int contentW = W - navW - S(36);
         EnsureFonts();
 
         // 1) 左侧导航栏背景 + 右侧细分割线
-        RECT sideR = { 0, 0, kNavWidth, H };
+        RECT sideR = { 0, 0, navW, H };
         FillRect(dc, &sideR, g_brSide ? g_brSide : (HBRUSH)(COLOR_WINDOW + 1));
         HPEN divPen = CreatePen(PS_SOLID, 1, ThBorder());
         HGDIOBJ op = SelectObject(dc, divPen);
-        MoveToEx(dc, kNavWidth - 1, 0, NULL);
-        LineTo(dc, kNavWidth - 1, H);
+        MoveToEx(dc, navW - 1, 0, NULL);
+        LineTo(dc, navW - 1, H);
         SelectObject(dc, op);
         DeleteObject(divPen);
 
         // 侧边栏品牌区
         SetBkMode(dc, TRANSPARENT);
-        HGDIOBJ of = SelectObject(dc, g_fontTitle);
+        HGDIOBJ of = SelectObject(dc, g_fontLogo ? g_fontLogo : g_fontTitle);
         SetTextColor(dc, ThText());
-        RECT br1 = { 18, 18, kNavWidth - 12, 46 };
-        DrawTextW(dc, L"HUAWEI VR", -1, &br1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT br1 = { S(14), S(16), navW - S(8), S(44) };
+        DrawTextW(dc, L"XGlassDesktop", -1, &br1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
-        RECT br2 = { 18, 46, kNavWidth - 12, 66 };
-        DrawTextW(dc, L"Glass Lite v1.6.5", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT br2 = { S(14), S(44), navW - S(8), S(64) };
+        DrawTextW(dc, L"VR / AR v1.6.5", -1, &br2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         // 2) 右侧内容区顶部标题栏 + 运行态胶囊（使用缓存，零进程快照开销）
         const wchar_t* pageTitles[4] = { L"首页概览", L"桌面投屏与空间设置", L"设备与驱动管理", L"常规设置与关于" };
         const wchar_t* pageSubs[4]   = {
-            L"一键切换 SteamVR / OnlyLix的OpenXR 与独立 3DoF 桌面模式，实时监控头显状态",
+            L"一键启动 VR 模式与独立 3DoF 桌面模式，实时监控头显状态",
             L"勾选投屏屏幕（支持多屏弧面），所有参数实时热生效",
-            L"驱动模式切换、OnlyLix的OpenXR 检测配置、VR 显示修复与日志诊断",
+            L"驱动模式切换、默认 VR 启动方式、华为 VR OpenXR 与日志诊断",
             L"开机自启、主题外观切换与版本更新记录"
         };
         SelectObject(dc, g_fontTitle);
         SetTextColor(dc, ThText());
-        RECT pt = { contentX, 14, contentX + contentW - 210, 42 };
+        RECT pt = { contentX, S(14), contentX + contentW - S(210), S(42) };
         DrawTextW(dc, pageTitles[g_curPage], -1, &pt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, g_fontSub);
         SetTextColor(dc, ThSub());
-        RECT psb = { contentX, 42, contentX + contentW - 210, 62 };
+        RECT psb = { contentX, S(42), contentX + contentW - S(210), S(62) };
         DrawTextW(dc, pageSubs[g_curPage], -1, &psb, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
 
@@ -2674,29 +3507,29 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                : (desk ? L"● 桌面模式运行中" : L"○ 空闲待机"));
         COLORREF pillBg = (svr || oxr) ? ThAccent() : (desk ? ThGreen() : ThBtn());
         COLORREF pillFg = (desk || svr || oxr) ? RGB(255, 255, 255) : ThSub();
-        DrawPill(dc, contentX + contentW - 196, 22, 196, 28, pillBg, pillFg, pillTxt);
+        DrawPill(dc, contentX + contentW - S(196), S(22), S(196), S(28), pillBg, pillFg, pillTxt);
 
         // 3) 当前页卡片
         if (g_curPage == 0) {
-            int c1Y = 70, c1H = 104;
-            int cCapY = c1Y + c1H + 12, cCapH = 152;
-            int c2Y = cCapY + cCapH + 12;
-            int c2H = H - c2Y - 46; if (c2H < 150) c2H = 150;
+            int c1Y = S(70), c1H = S(104);
+            int cCapY = c1Y + c1H + S(12), cCapH = S(152);
+            int c2Y = cCapY + cCapH + S(12);
+            int c2H = H - c2Y - S(46); if (c2H < S(150)) c2H = S(150);
             DrawCard(dc, contentX, c1Y,   contentW, c1H,   L"快速启动");
             DrawCard(dc, contentX, cCapY, contentW, cCapH, L"眼镜视角截屏与录屏（桌面模式 / SteamVR / OnlyLix的OpenXR）");
             DrawCard(dc, contentX, c2Y,   contentW, c2H,   L"设备与运行状态");
         } else if (g_curPage == 1) {
             DpPaintPage(dc, contentX, contentW, H);
         } else if (g_curPage == 2) {
-            int c1Y = 70, c1H = 196;
-            int c2Y = c1Y + c1H + 14;
-            int c2H = H - c2Y - 46; if (c2H < 120) c2H = 120;
-            DrawCard(dc, contentX, c1Y, contentW, c1H, L"驱动、OnlyLix的OpenXR 与显示模式维护");
+            int c1Y = S(70), c1H = S(230);
+            int c2Y = c1Y + c1H + S(14);
+            int c2H = H - c2Y - S(46); if (c2H < S(110)) c2H = S(110);
+            DrawCard(dc, contentX, c1Y, contentW, c1H, L"驱动、默认 VR 模式与显示模式维护");
             DrawCard(dc, contentX, c2Y, contentW, c2H, L"操作日志与诊断结果");
         } else if (g_curPage == 3) {
-            int c1Y = 70, c1H = 132;
-            int c2Y = c1Y + c1H + 14;
-            int c2H = H - c2Y - 46; if (c2H < 180) c2H = 180;
+            int c1Y = S(70), c1H = S(162);
+            int c2Y = c1Y + c1H + S(14);
+            int c2H = H - c2Y - S(46); if (c2H < S(150)) c2H = S(150);
             DrawCard(dc, contentX, c1Y, contentW, c1H, L"启动与外观");
             DrawCard(dc, contentX, c2Y, contentW, c2H, L"关于与更新");
         }
@@ -2719,10 +3552,40 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HSCROLL:
         DpHandleHScroll(h, LOWORD(w));
         return 0;
+    case WM_DPICHANGED: {
+        UpdateUiScale(h);
+        EnsureFonts(true, h);
+        const RECT* sug = (const RECT*)l;
+        if (sug) {
+            int nw = sug->right - sug->left;
+            int nh = sug->bottom - sug->top;
+            HMONITOR hm = MonitorFromRect(sug, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+            if (hm && GetMonitorInfoW(hm, &mi)) {
+                int maxW = (int)((mi.rcWork.right - mi.rcWork.left) * 0.94f);
+                int maxH = (int)((mi.rcWork.bottom - mi.rcWork.top) * 0.94f);
+                if (nw > maxW) nw = maxW;
+                if (nh > maxH) nh = maxH;
+            }
+            SetWindowPos(h, NULL, sug->left, sug->top, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LayoutChildren(h);
+        RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW);
+        return 0;
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)l;
-        mm->ptMinTrackSize.x = 880;
-        mm->ptMinTrackSize.y = 670;
+        int minW = S(860), minH = S(640);
+        HMONITOR hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+        if (hm && GetMonitorInfoW(hm, &mi)) {
+            int maxW = (mi.rcWork.right - mi.rcWork.left) - 24;
+            int maxH = (mi.rcWork.bottom - mi.rcWork.top) - 24;
+            if (minW > maxW) minW = maxW;
+            if (minH > maxH) minH = maxH;
+        }
+        mm->ptMinTrackSize.x = minW;
+        mm->ptMinTrackSize.y = minH;
         return 0;
     }
     case WM_TRAYICON:
@@ -2765,7 +3628,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (g_lblUpdStatus) SetWindowTextW(g_lblUpdStatus, st.c_str());
                     SetMsg(st);
                     std::wstring ask = st + L"\n\n是否立即前往 GitHub Release 页面下载？";
-                    if (MessageBoxW(h, ask.c_str(), L"HwVRGlassLite 检查更新", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                    if (MessageBoxW(h, ask.c_str(), L"XGlassDesktop 检查更新", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
                         ShellExecuteW(NULL, L"open", res->releaseUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
                     }
                 } else {
@@ -2796,7 +3659,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             } else {
                 g_wasOpenXrRunning = oxrNow;
             }
-            Cf20AutoPairSetPaused(SteamVrRunning() || oxrNow || DeskRunning());
+            bool deskNow = DeskRunning();
+            if (g_prevDeskRunning && !deskNow && !SteamVrRunning()) {
+                arglasses::DeviceInfo arInfo{};
+                if (HvIsArGlassesActive(&arInfo) && arInfo.supportsHid3D) {
+                    arglasses::DisplayInfo di = arglasses::FindDisplay();
+                    if (di.found && di.is3D) {
+                        arglasses::SetMode2D();
+                    }
+                }
+            }
+            g_prevDeskRunning = deskNow;
+            Cf20AutoPairSetPaused(SteamVrRunning() || oxrNow || deskNow);
             {
                 std::wstring oxrNote;
                 OpenXrTickAutoSwitch(&oxrNote);
@@ -2810,12 +3684,49 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 lastGuardTick = nowTick;
                 EnforcePatchModeGuard();
             }
-            static bool autoTried = false;
-            if (!autoTried) {
-                autoTried = true;
-                if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str())
-                    && !DeskRunning() && !SteamVrRunning() && !OpenXrRunning()) {
-                    PostMessageW(h, WM_COMMAND, IDC_DESKTOP, 0);
+            static ULONGLONG lastAutoDeskTryTick = 0;
+            static ULONGLONG sDeskDiscSince = 0;
+            bool connNow = HasAnyGlassesConnected();
+            if (DeskRunning()) {
+                bool keepOnDisc = (GetPrivateProfileIntW(L"general", L"keep_desk_on_disconnect", 0, ClientIni().c_str()) != 0);
+                if (connNow || keepOnDisc) {
+                    sDeskDiscSince = 0;
+                } else {
+                    if (sDeskDiscSince == 0) {
+                        sDeskDiscSince = nowTick;
+                    } else if (nowTick - sDeskDiscSince >= 15000ULL) {
+                        StopDesktop(false);
+                        sDeskDiscSince = 0;
+                        g_prevDeskRunning = false;
+                        // 不置 g_deskManualStopped = true，确保重新插入眼镜后仍可按自动启动策略拉起桌面模式
+                        RefreshStatus();
+                        UpdateModeButtons();
+                        SetMsg(L"检测到眼镜已断连超过 15 秒，已自动关闭桌面模式");
+                    }
+                }
+            } else {
+                sDeskDiscSince = 0;
+            }
+            if (!connNow) {
+                g_deskManualStopped = false;
+                g_prevGlassesConn = false;
+                lastAutoDeskTryTick = 0;
+            } else {
+                bool justConnected = !g_prevGlassesConn;
+                g_prevGlassesConn = true;
+                if (GetPrivateProfileIntW(L"general", L"autostart_desk", 0, ClientIni().c_str()) != 0
+                    && !DeskRunning() && !SteamVrRunning() && !OpenXrRunning() && !g_deskManualStopped) {
+                    if (justConnected || lastAutoDeskTryTick == 0 || (nowTick - lastAutoDeskTryTick >= 8000ULL)) {
+                        lastAutoDeskTryTick = nowTick;
+                        std::wstring autoErr;
+                        if (LaunchDesktopModeProcess(autoErr)) {
+                            g_prevDeskRunning = true;
+                            SetMsg(L"检测到设备已连接，已自动启动桌面模式");
+                            UpdateModeButtons();
+                        } else if (!autoErr.empty()) {
+                            SetMsg(L"自动启动桌面模式未就绪：" + autoErr);
+                        }
+                    }
                 }
             }
             return 0;
@@ -2859,28 +3770,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 RefreshStatus(); UpdateModeButtons(); return 0;
             }
-            int pick = ReadVrLaunchMode(); // 0=启动时选择 1=固定SteamVR 2=固定OpenXR
-            if (pick == 0) {
-                HMENU pm = CreatePopupMenu();
-                AppendMenuW(pm, MF_STRING, IDM_VR_PICK_STEAMVR, L"启动 SteamVR（OpenVR / 6DoF & 3DoF）");
-                AppendMenuW(pm, MF_STRING, IDM_VR_PICK_OPENXR,  L"启动 OnlyLix的OpenXR（Huawei-Vrglass-Runtime）");
-                RECT rcBtn = {0}; GetWindowRect(g_btnStart, &rcBtn);
-                int sel = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                              rcBtn.left, rcBtn.bottom + 2, 0, h, NULL);
-                DestroyMenu(pm);
-                if (sel == IDM_VR_PICK_STEAMVR) pick = 1;
-                else if (sel == IDM_VR_PICK_OPENXR) pick = 2;
-                else return 0;
-            }
+            int pick = HvIsArGlassesActive(NULL) ? 1 : ReadVrLaunchMode(); // AR 眼镜恒用 SteamVR；华为 VR 按「设备与驱动」默认启动方式
             if (pick == 1) {
                 if (GetDrvState() != DS_PATCHED) {
                     MessageBoxW(h, L"当前不是补丁模式：请先在「设备与驱动」中切换到补丁模式后再启动 SteamVR。",
-                                L"HwVRGlassLite", MB_OK | MB_ICONINFORMATION);
+                                L"XGlassDesktop", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
                 g_wasOpenXrRunning = false;
-                if (DeskRunning()) StopDesktop();
+                if (DeskRunning()) StopDesktop(false);
                 if (OpenXrRunning()) OpenXrStopClient();
+                {
+                    arglasses::DeviceInfo arInfo{};
+                    if (HvIsArGlassesActive(&arInfo)) {
+                        const wchar_t* arName = (arInfo.displayNameW && arInfo.displayNameW[0]) ? arInfo.displayNameW : L"AR 眼镜";
+                        SetMsg(Fmt(L"正在将 %s 切换为 3840×1080 3D 模式并启动 SteamVR…", arName));
+                        UpdateWindow(g_hMsg);
+                        arglasses::Ensure3DDisplay(5500);
+                    }
+                }
                 StartSteamVr(msg);
                 if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
                 SetMsg(msg); RefreshStatus(); UpdateModeButtons(); return 0;
@@ -2893,7 +3801,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     RefreshStatus();
                     if (!located) return 0;
                 }
-                if (DeskRunning()) StopDesktop();
+                if (DeskRunning()) StopDesktop(false);
                 if (SteamVrRunning()) {
                     std::wstring rr; KillSteamVr(rr);
                     SetMsg(L"正在关闭 SteamVR…"); UpdateWindow(g_hMsg);
@@ -2902,35 +3810,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Cf20AutoPairSetPaused(true);
                 SetMsg(L"正在切换头显为扩展模式并启动 VR 模式（OnlyLix的OpenXR）…"); UpdateWindow(g_hMsg);
                 if (!OpenXrStartClient(msg)) {
-                    MessageBoxW(h, msg.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                    MessageBoxW(h, msg.c_str(), L"XGlassDesktop", MB_OK | MB_ICONWARNING);
                 }
                 if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
                 SetMsg(msg);
                 RefreshStatus(); UpdateModeButtons(); return 0;
             }
         }
-        case IDC_START_DROP: {
-            int curMode = ReadVrLaunchMode();
-            HMENU pm = CreatePopupMenu();
-            AppendMenuW(pm, MF_STRING | (curMode == 0 ? MF_CHECKED : 0), IDM_VR_ASK,     L"启动时选择（SteamVR / OnlyLix的OpenXR）");
-            AppendMenuW(pm, MF_STRING | (curMode == 1 ? MF_CHECKED : 0), IDM_VR_STEAMVR, L"固定启动 SteamVR");
-            AppendMenuW(pm, MF_STRING | (curMode == 2 ? MF_CHECKED : 0), IDM_VR_OPENXR,  L"固定启动 OnlyLix的OpenXR");
-            RECT rcBtn = {0}; GetWindowRect(g_btnStart, &rcBtn);
-            int sel = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                          rcBtn.left, rcBtn.bottom + 2, 0, h, NULL);
-            DestroyMenu(pm);
-            if (sel == IDM_VR_ASK) {
-                SaveVrLaunchMode(0);
-                SetMsg(L"VR 启动方式已设为：每次启动时选择（SteamVR / OnlyLix的OpenXR）");
+        case IDC_DEV_VRLAUNCH_MODE: {
+            if (HIWORD(w) == CBN_SELCHANGE && g_cbVrLaunch) {
+                int sel = (int)SendMessageW(g_cbVrLaunch, CB_GETCURSEL, 0, 0);
+                int mode = (sel == 1) ? 2 : 1;
+                SaveVrLaunchMode(mode);
                 UpdateModeButtons();
-            } else if (sel == IDM_VR_STEAMVR) {
-                SaveVrLaunchMode(1);
-                SetMsg(L"VR 启动方式已设为：固定启动 SteamVR");
-                UpdateModeButtons();
-            } else if (sel == IDM_VR_OPENXR) {
-                SaveVrLaunchMode(2);
-                SetMsg(L"VR 启动方式已设为：固定启动 OnlyLix的OpenXR");
-                UpdateModeButtons();
+                SetMsg(mode == 2
+                    ? L"默认 VR 启动方式已设为：OnlyLix的OpenXR（仅适用于华为 VR 眼镜，AR 眼镜将自动使用 SteamVR）"
+                    : L"默认 VR 启动方式已设为：SteamVR（通用，支持华为 VR 与 AR 眼镜）");
             }
             return 0;
         }
@@ -2944,13 +3839,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int on = (SendDlgItemMessageW(h, IDC_AUTOSTART_DESK, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
             wchar_t b[8]; swprintf(b, 8, L"%d", on);
             WritePrivateProfileStringW(L"general", L"autostart_desk", b, ClientIni().c_str());
-            SetMsg(on ? L"已开启：客户端启动时自动进入桌面模式" : L"已关闭：不再自动启动桌面模式");
+            if (on) g_deskManualStopped = false;
+            SetMsg(on ? L"已开启：检测到设备连接时自动进入桌面模式" : L"已关闭：不再自动启动桌面模式");
             return 0;
         }
         case IDC_AUTOSTART_BOOT: {
             bool on = SendDlgItemMessageW(h, IDC_AUTOSTART_BOOT, BM_GETCHECK, 0, 0) == BST_CHECKED;
             SetBootAutostart(on);
             SetMsg(on ? L"已开启开机自启（启动后最小化到托盘）" : L"已关闭开机自启");
+            return 0;
+        }
+        case IDC_KEEP_DESK_DISC: {
+            int on = (SendDlgItemMessageW(h, IDC_KEEP_DESK_DISC, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            wchar_t b[8]; swprintf(b, 8, L"%d", on);
+            WritePrivateProfileStringW(L"general", L"keep_desk_on_disconnect", b, ClientIni().c_str());
+            SetMsg(on ? L"已开启：眼镜断连时保持桌面模式运行"
+                      : L"已关闭：眼镜断连超过 15 秒将自动关闭桌面模式");
             return 0;
         }
         case IDC_THEME_AUTO:
@@ -2988,9 +3892,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         case IDC_DESKTOP: {
             if (DeskRunning()) {
+                g_deskManualStopped = true;
                 StopDesktop();
                 SetMsg(L"已关闭桌面模式"); RefreshStatus(); UpdateModeButtons(); return 0;
             }
+            g_deskManualStopped = false;
             if (SteamVrRunning()) {
                 std::wstring rr; KillSteamVr(rr);
                 SetMsg(L"正在关闭 SteamVR…"); UpdateWindow(g_hMsg);
@@ -3000,32 +3906,37 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 OpenXrStopClient();
                 SetMsg(L"正在关闭 OnlyLix的OpenXR 模式…"); UpdateWindow(g_hMsg);
             }
-            SetMsg(L"正在把眼镜屏切回扩展模式…"); UpdateWindow(g_hMsg);
+            SetMsg(HvIsArGlassesActive(NULL)
+                ? Fmt(L"正在将 %s 切换为 3840×1080 3D 模式…", HvArDeviceNameW().c_str())
+                : L"正在把眼镜屏切回扩展模式…");
+            UpdateWindow(g_hMsg);
+            DpCheckDeviceAutoSwitch(h, true);
             {
                 std::wstring note;
                 if (!HvEnsureGlassesDisplay(note)) {
                     std::wstring m = L"桌面模式没启动：眼镜屏未能切换为扩展模式。\n\n" + note +
                                      L"\n\n临时办法：拔插一次眼镜的 USB-C 线（或重启眼镜），再点一次「启动桌面模式」。";
-                    MessageBoxW(h, m.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                    MessageBoxW(h, m.c_str(), L"XGlassDesktop", MB_OK | MB_ICONWARNING);
                     SetMsg(L"眼镜屏未就绪，桌面模式未启动（详见 display_switch.log）");
                     RefreshStatus(); UpdateModeButtons();
                     return 0;
                 }
             }
             std::wstring dir = ExeDir() + L"\\desktop-mode";
-            std::wstring exe = dir + L"\\HwVRDesktop.exe";
+            std::wstring exe = dir + L"\\DesktopMode.exe";
             if (!FileExists(exe)) {
                 std::wstring m = L"未找到桌面模式程序：\n" + exe +
                                  L"\n\n请把 desktop-mode 文件夹放到程序目录下。";
-                MessageBoxW(h, m.c_str(), L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                MessageBoxW(h, m.c_str(), L"XGlassDesktop", MB_OK | MB_ICONWARNING);
                 return 0;
             }
             wchar_t args[64];
             swprintf(args, 64, L"--parent %lu", (unsigned long)GetCurrentProcessId());
             HINSTANCE r = ShellExecuteW(NULL, L"open", exe.c_str(), args, dir.c_str(), SW_SHOWNORMAL);
             if ((INT_PTR)r <= 32) {
-                MessageBoxW(h, L"启动桌面模式失败（可能被安全软件拦截）。", L"HwVRGlassLite", MB_OK | MB_ICONWARNING);
+                MessageBoxW(h, L"启动桌面模式失败（可能被安全软件拦截）。", L"XGlassDesktop", MB_OK | MB_ICONWARNING);
             } else {
+                g_prevDeskRunning = true;
                 SetMsg(L"已启动桌面模式：可在左侧「桌面投屏」页勾选多屏与实时调节参数");
                 UpdateModeButtons();
                 RefreshStatus();
@@ -3047,6 +3958,38 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetMsg(GetDrvState() == DS_PATCHED ? L"已切换到补丁模式（内置震动翻译）" : L"已切换到原厂模式");
             RefreshStatus(); return 0;
         case IDC_ADV_VRMODE: {
+            arglasses::DeviceInfo arInfo{};
+            if (HvIsArGlassesActive(&arInfo)) {
+                const wchar_t* arName = (arInfo.displayNameW && arInfo.displayNameW[0]) ? arInfo.displayNameW : L"AR 眼镜";
+                if (!arInfo.supportsHid3D) {
+                    msg = Fmt(L"%s 暂不支持 USB 指令切换 3D/2D，请直接使用眼镜机身按键切换。", arName);
+                    if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                    SetMsg(msg);
+                    return 0;
+                }
+                arglasses::DisplayInfo rdi = arglasses::FindDisplay();
+                bool is3D = (rdi.found && rdi.is3D);
+                if (is3D) {
+                    if (DeskRunning()) StopDesktop();
+                    SetMsg(Fmt(L"正在将 %s 切换为 1920×1080 2D 模式…", arName)); UpdateWindow(g_hMsg);
+                    bool ok = arglasses::SetMode2D();
+                    Sleep(600);
+                    msg = ok ? Fmt(L"已将 %s 切换为 1920×1080 2D 模式。", arName)
+                             : Fmt(L"切换 %s 为 2D 模式失败（请检查 USB 连接）。", arName);
+                    if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                    SetMsg(msg);
+                } else {
+                    SetMsg(Fmt(L"正在将 %s 切换为 3840×1080 3D 模式…", arName)); UpdateWindow(g_hMsg);
+                    bool ok = arglasses::Ensure3DDisplay(5500);
+                    msg = ok ? Fmt(L"已将 %s 切换为 3840×1080 3D 模式（SBS）。", arName)
+                             : Fmt(L"已发送 3D 模式指令，但未检测到 %s 的 3840×1080 显示输出（请检查 Type-C 视频输出）。", arName);
+                    if (g_devLog) SetWindowTextW(g_devLog, msg.c_str());
+                    SetMsg(msg);
+                }
+                RefreshStatus();
+                UpdateModeButtons();
+                return 0;
+            }
             bool wasExt = HvFindGlassesDisplay();
             if (wasExt) {
                 SetMsg(L"正在切换为直连模式…"); UpdateWindow(g_hMsg);
@@ -3278,7 +4221,7 @@ static int RunDimmer(void) {
     if (!ov || !st) { DimLog("取不到 IVROverlay/IVRSettings"); if (pShut) pShut(); return 1; }
     DimLog("overlay 接口已拿到（亮度能力见驱动日志里的 camprod 行）");
     vr::VROverlayHandle_t h = vr::k_ulOverlayHandleInvalid;
-    vr::EVROverlayError oe = ov->CreateOverlay("hwvrglasslite.dimmer", "HwVRGlassLite 亮度", &h);
+    vr::EVROverlayError oe = ov->CreateOverlay("hwvrglasslite.dimmer", "XGlassDesktop 亮度", &h);
     if (oe != vr::VROverlayError_None) { DimLog("CreateOverlay 失败 err=%d", (int)oe); if (pShut) pShut(); return 1; }
     unsigned char black[4] = { 0, 0, 0, 255 };                  // BGRA 纯黑
     ov->SetOverlayRaw(h, black, 1, 1, 4);
@@ -3361,7 +4304,7 @@ static int RunCli(int argc, wchar_t** argv) {
         HKEY k;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
             wchar_t buf[1024] = { 0 }; DWORD sz = sizeof(buf);
-            if (RegQueryValueExW(k, L"HwVRGlassLite", NULL, NULL, (BYTE*)buf, &sz) == ERROR_SUCCESS)
+            if (RegQueryValueExW(k, L"XGlassDesktop", NULL, NULL, (BYTE*)buf, &sz) == ERROR_SUCCESS)
                 result += L"注册表 Run 值: " + std::wstring(buf) + L"\r\n";
             else result += L"注册表 Run 值: （无此项）\r\n";
             RegCloseKey(k);
@@ -3381,7 +4324,7 @@ static int RunCli(int argc, wchar_t** argv) {
         } else {
             if (!DeskRunning()) {
                 std::wstring dir = ExeDir() + L"\\desktop-mode";
-                std::wstring exe = dir + L"\\HwVRDesktop.exe";
+                std::wstring exe = dir + L"\\DesktopMode.exe";
                 if (!FileExists(exe)) {
                     result += L"未找到 " + exe + L"\r\n";
                 } else {
@@ -3402,6 +4345,7 @@ static int RunCli(int argc, wchar_t** argv) {
         std::wstring m, extNote;
         EnsureOfficialDriverExtracted(&extNote);
         if (!extNote.empty()) m += extNote + L"\r\n";
+        RemoveLegacyClientDriverRegs(BaseDir());
         if (GetDrvState() == DS_PATCHED) {
             std::wstring rm; RegisterDriver(false, rm);
             m += rm;
@@ -3453,13 +4397,13 @@ static int RunCli(int argc, wchar_t** argv) {
         result += Fmt(L"厂商清单要求的原厂哈希    : %s\r\n", kOriginalSha);
         result += Fmt(L"本地补丁 DLL(应与之相同) : %s\r\n", FileExists(PathProxySrc()) ? Sha(PathProxySrc()).c_str() : L"(缺 patch\\driver_huaweiVR.dll)");
     } else {
-        result = L"HwVRGlassLite 命令行用法：\r\n"
+        result = L"XGlassDesktop 命令行用法：\r\n"
                  L"  --status                     查看设备/驱动/SteamVR/模式状态\r\n"
                  L"  --start-vr / --stop-vr       启动 / 关闭 SteamVR\r\n"
                  L"  --to-patch / --to-factory    切换到 补丁模式 / 原厂模式（需先关 SteamVR）\r\n"
                  L"  --register / --unregister    把驱动登记进 SteamVR / 从 SteamVR 注销\r\n"
                  L"  --dimmer                     常驻调光器（跟 SteamVR 亮度滑条，一般由驱动自动拉起）\r\n"
-                 L"  --disable-assistant [off]    禁用（改名）/ 恢复 原版华为助手\r\n"
+                 L"  --disable-assistant [off]    禁用（改名）/ 恢复 原版助手\r\n"
                  L"  --haptic mode=2 dur=40 gap=120 inten=10   写震动参数\r\n"
                  L"  --to-desktop / --to-vr        切到桌面模式 / 切回 VR 模式\r\n"
     L"  --autostart [off]            开启 / 关闭开机自启（--tray 进托盘）\r\n"
@@ -3513,19 +4457,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
     }
     if (argv) LocalFree(argv);
 
+    // 进程级 Per-Monitor V2 DPI 感知兜底（与 manifest 一致）
+    {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        typedef BOOL (WINAPI* PFN_SetCtx)(HANDLE);
+        auto fnCtx = u32 ? (PFN_SetCtx)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : NULL;
+        if (!fnCtx || !fnCtx((HANDLE)-4 /* PER_MONITOR_AWARE_V2 */)) SetProcessDPIAware();
+    }
+
     // 单实例：已经开着就把已有窗口激活，不再开第二个
-    HANDLE instMutex = CreateMutexW(NULL, FALSE, L"HwVRGlassLite_UI_SingleInstance");
+    HANDLE instMutex = CreateMutexW(NULL, FALSE, L"XGlassDesktop_UI_SingleInstance");
     if (instMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND ex = FindWindowW(L"HwVRGlassLiteWnd", NULL);
+        HWND ex = FindWindowW(L"XGlassDesktopWnd", NULL);
         if (ex) { ShowWindow(ex, SW_RESTORE); SetForegroundWindow(ex); }
         return 0;
     }
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    MigrateLegacyBrandNames();
     UiInitDarkModeSupport();
     EnsureOfficialDriverExtracted(nullptr);
     LoadTheme();
     RebuildBrushes();
+    UpdateUiScale(NULL);
 
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
@@ -3535,13 +4489,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdline, int) {
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
     wc.hbrBackground = g_brBg;
-    wc.lpszClassName = L"HwVRGlassLiteWnd";
+    wc.lpszClassName = L"XGlassDesktopWnd";
     RegisterClassExW(&wc);
     { INITCOMMONCONTROLSEX icc = { sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES }; InitCommonControlsEx(&icc); }   // 滑条控件
 
+    int initW = S(960), initH = S(716);
+    {
+        RECT work = { 0, 0, 1920, 1080 };
+        HMONITOR hm = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+        if (hm && GetMonitorInfoW(hm, &mi)) work = mi.rcWork;
+        else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        int maxW = (int)((work.right - work.left) * 0.92f);
+        int maxH = (int)((work.bottom - work.top) * 0.92f);
+        if (initW > maxW) initW = maxW;
+        if (initH > maxH) initH = maxH;
+    }
+
     HWND h = CreateWindowExW(0, wc.lpszClassName, kTitle,
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 960, 716, NULL, NULL, hInst, NULL);
+                             CW_USEDEFAULT, CW_USEDEFAULT, initW, initH, NULL, NULL, hInst, NULL);
     if (!h) return 1;
     CenterWindow(h);
     if (g_startInTray) {

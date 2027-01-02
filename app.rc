@@ -16,12 +16,12 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "CompanyName", "HwVRGlassLite Open Source Project\0"
-            VALUE "FileDescription", "Huawei VR Glass Lightweight Client\0"
+            VALUE "CompanyName", "XGlassDesktop Open Source Project\0"
+            VALUE "FileDescription", "XGlassDesktop VR/AR Headset Client\0"
             VALUE "FileVersion", "1.6.5.0\0"
-            VALUE "InternalName", "HwVRGlassLite\0"
-            VALUE "OriginalFilename", "HwVRGlassLite.exe\0"
-            VALUE "ProductName", "HwVRGlassLite\0"
+            VALUE "InternalName", "XGlassDesktop\0"
+            VALUE "OriginalFilename", "XGlassDesktop.exe\0"
+            VALUE "ProductName", "XGlassDesktop\0"
             VALUE "ProductVersion", "1.6.5.0\0"
         END
     END

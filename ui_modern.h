@@ -68,7 +68,7 @@ static LRESULT CALLBACK ModernComboProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT
         HPEN bdPen  = CreatePen(PS_SOLID, 1, bdCol);
         HGDIOBJ ob = SelectObject(dc, bgBr);
         HGDIOBJ op = SelectObject(dc, bdPen);
-        RoundRect(dc, 0, 0, W, H, 8, 8);
+        RoundRect(dc, 0, 0, W, H, S(8), S(8));
         SelectObject(dc, ob);
         SelectObject(dc, op);
         DeleteObject(bgBr);
@@ -88,18 +88,20 @@ static LRESULT CALLBACK ModernComboProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT
         HFONT useFont = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
         if (!useFont) useFont = g_fontUi;
         HGDIOBJ of = SelectObject(dc, useFont);
-        RECT tr = { 10, 0, W - 26, H };
+        RECT tr = { S(10), 0, W - S(26), H };
         DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, of);
 
         // 右侧现代下拉 V 形箭头
-        int cx = W - 14;
+        int cx = W - S(14);
         int cy = H / 2;
-        HPEN arPen = CreatePen(PS_SOLID, 2, focused ? ThAccent() : ThSub());
+        int aw = S(4);
+        int ah = S(2);
+        HPEN arPen = CreatePen(PS_SOLID, (S(2) > 1 ? S(2) : 2), focused ? ThAccent() : ThSub());
         HGDIOBJ oa = SelectObject(dc, arPen);
-        MoveToEx(dc, cx - 4, cy - 2, NULL);
-        LineTo(dc, cx, cy + 2);
-        LineTo(dc, cx + 5, cy - 3);
+        MoveToEx(dc, cx - aw, cy - ah, NULL);
+        LineTo(dc, cx, cy + ah);
+        LineTo(dc, cx + aw + 1, cy - ah - 1);
         SelectObject(dc, oa);
         DeleteObject(arPen);
 
@@ -137,19 +139,19 @@ static LRESULT CALLBACK ModernTrackbarProc(HWND h, UINT m, WPARAM w, LPARAM l, U
         FillRect(dc, &rc, bgBr);
         DeleteObject(bgBr);
 
-        const int pad = 9;
+        const int pad = S(9);
         int tx0 = pad;
         int tx1 = W - pad;
         if (tx1 < tx0 + 4) tx1 = tx0 + 4;
         int cy = H / 2;
-        int th = 4;
+        int th = S(4); if (th < 3) th = 3;
 
         // 背景细轨道
         HBRUSH trBr = CreateSolidBrush(ThBorder());
         HPEN trPen  = CreatePen(PS_SOLID, 1, ThBorder());
         HGDIOBJ ob = SelectObject(dc, trBr);
         HGDIOBJ op = SelectObject(dc, trPen);
-        RoundRect(dc, tx0, cy - th / 2, tx1, cy + th / 2 + 1, 4, 4);
+        RoundRect(dc, tx0, cy - th / 2, tx1, cy + th / 2 + 1, th, th);
         SelectObject(dc, ob);
         SelectObject(dc, op);
         DeleteObject(trBr);
@@ -173,7 +175,7 @@ static LRESULT CALLBACK ModernTrackbarProc(HWND h, UINT m, WPARAM w, LPARAM l, U
             HPEN acPen  = CreatePen(PS_SOLID, 1, ThAccent());
             HGDIOBJ ob2 = SelectObject(dc, acBr);
             HGDIOBJ op2 = SelectObject(dc, acPen);
-            RoundRect(dc, tx0, cy - th / 2, cx, cy + th / 2 + 1, 4, 4);
+            RoundRect(dc, tx0, cy - th / 2, cx, cy + th / 2 + 1, th, th);
             SelectObject(dc, ob2);
             SelectObject(dc, op2);
             DeleteObject(acBr);
@@ -183,7 +185,7 @@ static LRESULT CALLBACK ModernTrackbarProc(HWND h, UINT m, WPARAM w, LPARAM l, U
         // Win11 Fluent 圆形滑块
         bool dragging = (GetCapture() == h);
         bool focused  = (GetFocus() == h);
-        int rad = dragging ? 8 : (focused ? 7 : 6);
+        int rad = dragging ? S(8) : (focused ? S(7) : S(6));
         HBRUSH oBr = CreateSolidBrush(ThAccent());
         HPEN oPen  = CreatePen(PS_SOLID, 1, ThAccent());
         HGDIOBJ ob3 = SelectObject(dc, oBr);
@@ -194,7 +196,7 @@ static LRESULT CALLBACK ModernTrackbarProc(HWND h, UINT m, WPARAM w, LPARAM l, U
         DeleteObject(oBr);
         DeleteObject(oPen);
 
-        int irad = dragging ? 4 : 3;
+        int irad = dragging ? S(4) : S(3);
         COLORREF innerCol = g_dark ? RGB(240, 246, 255) : RGB(255, 255, 255);
         HBRUSH iBr = CreateSolidBrush(innerCol);
         HPEN iPen  = CreatePen(PS_SOLID, 1, innerCol);
@@ -255,8 +257,8 @@ static LRESULT CALLBACK ModernCheckRadioProc(HWND h, UINT m, WPARAM w, LPARAM l,
         bool enabled   = IsWindowEnabled(h) != FALSE;
         bool focused   = (GetFocus() == h);
 
-        int box = 16;
-        int bx  = 1;
+        int box = S(16);
+        int bx  = S(1);
         int by  = (H - box) / 2;
 
         if (isRadio) {
@@ -269,10 +271,11 @@ static LRESULT CALLBACK ModernCheckRadioProc(HWND h, UINT m, WPARAM w, LPARAM l,
             SelectObject(dc, ob); SelectObject(dc, op);
             DeleteObject(br); DeleteObject(pn);
             if (checked) {
+                int ins = S(5);
                 HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
                 HPEN wp   = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
                 HGDIOBJ ob2 = SelectObject(dc, wb), op2 = SelectObject(dc, wp);
-                Ellipse(dc, bx + 5, by + 5, bx + box - 5, by + box - 5);
+                Ellipse(dc, bx + ins, by + ins, bx + box - ins, by + box - ins);
                 SelectObject(dc, ob2); SelectObject(dc, op2);
                 DeleteObject(wb); DeleteObject(wp);
             }
@@ -282,15 +285,15 @@ static LRESULT CALLBACK ModernCheckRadioProc(HWND h, UINT m, WPARAM w, LPARAM l,
             HBRUSH br = CreateSolidBrush(fill);
             HPEN pn   = CreatePen(PS_SOLID, 1, bdr);
             HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pn);
-            RoundRect(dc, bx, by, bx + box, by + box, 5, 5);
+            RoundRect(dc, bx, by, bx + box, by + box, S(5), S(5));
             SelectObject(dc, ob); SelectObject(dc, op);
             DeleteObject(br); DeleteObject(pn);
             if (checked) {
-                HPEN ck = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
+                HPEN ck = CreatePen(PS_SOLID, (S(2) > 1 ? S(2) : 2), RGB(255, 255, 255));
                 HGDIOBJ oc = SelectObject(dc, ck);
-                MoveToEx(dc, bx + 4, by + 8, NULL);
-                LineTo(dc, bx + 7, by + 11);
-                LineTo(dc, bx + 13, by + 5);
+                MoveToEx(dc, bx + S(4), by + S(8), NULL);
+                LineTo(dc, bx + S(7), by + S(11));
+                LineTo(dc, bx + S(13), by + S(5));
                 SelectObject(dc, oc);
                 DeleteObject(ck);
             }
@@ -303,7 +306,7 @@ static LRESULT CALLBACK ModernCheckRadioProc(HWND h, UINT m, WPARAM w, LPARAM l,
         HFONT useFont = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
         if (!useFont) useFont = g_fontUi;
         HGDIOBJ of = SelectObject(dc, useFont);
-        RECT tr = { bx + box + 7, 0, W, H };
+        RECT tr = { bx + box + S(7), 0, W, H };
         DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(dc, of);
 
@@ -423,7 +426,7 @@ static void UiCheckGithubUpdateAsync(HWND hWnd, const std::wstring& curVer) {
         UpdCheckResult* res = new UpdCheckResult();
         res->releaseUrl = L"https://github.com/fkun1754/HwVRGlassLite/releases";
 
-        HINTERNET hSess = WinHttpOpen(L"HwVRGlassLite-Updater/1.6",
+        HINTERNET hSess = WinHttpOpen(L"XGlassDesktop-Updater/1.6",
                                       WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSess) {

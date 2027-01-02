@@ -14,6 +14,7 @@
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <stdarg.h>
+#include "ar_glasses_hid.h"
 
 // ---------------------------------------------------------------- 日志
 static void HvSwitchLog(const char* fmt, ...) {
@@ -244,9 +245,56 @@ static void HvStopSteamVrFully() {
     HvSwitchLog("警告：SteamVR 反复自动重启，未能稳定退出");
 }
 
+// ---------------------------------------------------------------- 多品牌 AR 眼镜状态检测
+// 当 CV10 未连接且检测到支持的多品牌 AR 眼镜 HID（RayNeo / XREAL / VITURE / Rokid）时返回 true
+static bool HvIsArGlassesActive(arglasses::DeviceInfo* outInfo) {
+    if (arglasses::HasCv10HmdHid()) return false;
+    if (HvFindGlassesDisplay(NULL, NULL, NULL)) return false;
+    return arglasses::FindConnectedDevice(outInfo);
+}
+
+static bool HvIsRayNeoActive() {
+    return HvIsArGlassesActive(NULL);
+}
+
+static std::wstring HvArDeviceNameW() {
+    arglasses::DeviceInfo info{};
+    if (HvIsArGlassesActive(&info) && info.displayNameW && info.displayNameW[0]) {
+        return std::wstring(info.displayNameW);
+    }
+    return L"AR 眼镜";
+}
+
+static bool HvFindRayNeoDisplay(arglasses::DisplayInfo* outInfo = NULL) {
+    arglasses::DisplayInfo di = arglasses::FindDisplay();
+    if (outInfo) *outInfo = di;
+    return di.found;
+}
+
+static std::wstring HvRayNeoModeSummary(bool* outIs3D = NULL) {
+    arglasses::DisplayInfo di = arglasses::FindDisplay();
+    if (outIs3D) *outIs3D = (di.found && di.is3D);
+    if (!di.found) return L"未检测到显示器输出";
+    return di.is3D ? L"3840×1080 3D SBS" : L"1920×1080 2D";
+}
+
 // ---------------------------------------------------------------- 主流程：确保眼镜屏回到桌面
-// 顺序：先等 SteamVR 真退出 → 若为 N 卡调 NVAPI 关直连 → 通用 Windows CCD 启用眼镜屏 → 可选软重插
+// 顺序：若为多品牌 AR 眼镜则确保 3840x1080 3D SBS；否则为 CV10 走原有流程
 static bool HvEnsureGlassesDisplay(std::wstring& note) {
+    arglasses::DeviceInfo arInfo{};
+    if (HvIsArGlassesActive(&arInfo)) {
+        arglasses::DisplayInfo di;
+        HvSwitchLog("%s: 确保 3840x1080 3D SBS 模式…", arInfo.modelName);
+        if (arglasses::Ensure3DDisplay(5500, &di)) {
+            HvSwitchLog("%s: 已就绪 (%ls %dx%d@%dHz 3D SBS)",
+                        arInfo.modelName, di.devName.c_str(), di.w, di.h, di.hz);
+            return true;
+        }
+        note += std::wstring(arInfo.displayNameW ? arInfo.displayNameW : L"AR 眼镜") +
+                L" 未能切换至 3840×1080 3D SBS 模式，请检查 Type-C 视频输出连接后重试。";
+        HvSwitchLog("%s: 切换 3840x1080 3D SBS 超时", arInfo.modelName);
+        return false;
+    }
     // 0) 先判断当前显示模式：眼镜屏已经在 Windows 桌面里（扩展模式）就直接用，什么都不切
     {
         std::wstring dev;

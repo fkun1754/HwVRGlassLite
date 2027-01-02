@@ -71,17 +71,19 @@ static bool OpenXrPromptInstallOrLocate(HWND hOwner, std::wstring* note = nullpt
     std::wstring text;
     if (cur.empty()) {
         text = L"未检测到外置 OnlyLix的OpenXR 组件（Huawei-Vrglass-Runtime）。\n\n"
-               L"OnlyLix的OpenXR 为可选外置组件：若已安装到自定义目录，请点击「否」手动选择安装目录；否则点击「是」前往 GitHub 下载安装。\n\n"
+               L"说明：OnlyLix 的 OpenXR 组件为华为 VR（Huawei VR Glass）专用组件，AR 眼镜请直接使用 SteamVR 模式。\n\n"
+               L"若已安装到自定义目录，请点击「否」手动选择安装目录；否则点击「是」前往 GitHub 下载安装。\n\n"
                L"• 点击「是」：打开 GitHub 下载页安装 Huawei-Vrglass-Runtime\n"
                L"• 点击「否」：我已安装，手动选择安装目录\n"
                L"• 点击「取消」：返回";
     } else {
-        text = L"已检测到外置 OnlyLix的OpenXR 组件：\n" + cur + L"\n\n"
+        text = L"已检测到外置 OnlyLix的OpenXR 组件（华为 VR 专用）：\n" + cur + L"\n\n"
+               L"说明：该组件仅适用于华为 VR（Huawei VR Glass）眼镜，AR 眼镜请直接使用 SteamVR 模式。\n\n"
                L"• 点击「是」：打开 GitHub 页面查看或下载新版\n"
                L"• 点击「否」：重新选择外置 OnlyLix的OpenXR 安装目录\n"
                L"• 点击「取消」：保持当前路径";
     }
-    int r = MessageBoxW(hOwner, text.c_str(), L"OnlyLix的OpenXR 组件（Huawei-Vrglass-Runtime）",
+    int r = MessageBoxW(hOwner, text.c_str(), L"华为 VR · OnlyLix的OpenXR 组件",
                         MB_YESNOCANCEL | MB_ICONINFORMATION);
     if (r == IDYES) {
         ShellExecuteW(NULL, L"open", kOpenXrDownloadUrl, NULL, NULL, SW_SHOWNORMAL);

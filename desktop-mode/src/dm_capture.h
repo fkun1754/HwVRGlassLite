@@ -60,5 +60,5 @@ struct DmCapture {
                std::string* err = NULL);
     void Stop();
     bool Acquire();                 // 有新帧则更新 tex，返回是否更新
-    void UpdateCursor(ID3D11Device* d);
+    void UpdateCursor(ID3D11Device* d, bool forceShape = false);
 };

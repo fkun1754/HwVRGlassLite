@@ -1,6 +1,7 @@
 // dm_gfx.cpp
 #include "dm_gfx.h"
 #include "dm_log.h"
+#include "../../ar_glasses_hid.h"
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #include <wincodec.h>
@@ -24,7 +25,7 @@ cbuffer Frame : register(b0)
     float4 gLens;     // 畸变 k1, k2, 1/缩放, 立体视差
     float4 gLens2;    // 官方: k3, k4, k5, d
     float4 gLens3;    // 官方: k0, scale, 模式(1=官方多项式), 保留
-    float4 gEye;      // 单眼面板校准: 镜像X, 镜像Y, 偏移X, 偏移Y
+    float4 gEye;      // PSBlit: 单眼面板校准(镜像/偏移); PSBg: 当前眼3D世界坐标(xyz) + 时间秒(w)
     float4 gEye2;     // 单眼面板校准: 旋转(弧度), 保留x3
 };
 
@@ -131,12 +132,49 @@ float4 PSBlit(BgOut i) : SV_TARGET
     return float4(col.rgb * (mask * edge), 1.0);
 }
 
+// 射线-球面求交：返回 (tNear, tFar)，未命中返回 (-1, -1)
+float2 IntersectSphere2(float3 ro, float3 rd, float3 center, float radius)
+{
+    float3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float disc = b * b - c;
+    if (disc < 0.0) return float2(-1.0, -1.0);
+    float s = sqrt(disc);
+    return float2(-b - s, -b + s);
+}
+
+float Hash31(float3 p)
+{
+    return frac(sin(dot(p, float3(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+
+float3 StarLayer(float3 dir, float scale, float threshold, float timeSec, float twinkleAmt, float sharpness)
+{
+    float3 sp = dir * scale;
+    float3 cell = floor(sp);
+    float h1 = Hash31(cell);
+    if (h1 < threshold) return float3(0.0, 0.0, 0.0);
+    float h2 = Hash31(cell + float3(19.19, 7.31, 41.7));
+    float h3 = Hash31(cell + float3(53.7, 97.1, 13.3));
+    float3 jitter = (float3(h1, h2, h3) - 0.5) * 0.62;
+    float3 diff = frac(sp) - 0.5 - jitter;
+    float d2 = dot(diff, diff);
+    float core = exp(-d2 * sharpness);
+    float mag = saturate((h1 - threshold) / max(1.0 - threshold, 1e-4));
+    float tw = 1.0 - twinkleAmt + twinkleAmt * sin(timeSec * (1.1 + h2 * 2.1) + h3 * 62.8318);
+    float3 tint = lerp(float3(1.00, 0.88, 0.72), float3(0.76, 0.88, 1.00), h2);
+    return tint * (core * (0.45 + 0.55 * mag) * tw);
+}
+
 float4 PSBg(BgOut i) : SV_TARGET
 {
     float3 d = normalize(gFwd.xyz + gRayX.xyz * (i.ndc.x * gRayX.w) + gRayY.xyz * (i.ndc.y * gRayY.w));
+    float3 eyePos = gEye.xyz;
+    float timeSec = gEye.w;
     float br = gP.x;
     int mode = (int)gFwd.w;
-    float3 rgb;
+    float3 rgb = float3(0.0, 0.0, 0.0);
     if (mode == 9) {
         rgb = float3(0.0, 0.0, 0.0);            // 纯黑 360°（黑底）
     } else if (mode == 2) {
@@ -164,31 +202,420 @@ float4 PSBg(BgOut i) : SV_TARGET
         } else {
             rgb = gTex.Sample(gSamp, float2(u, v)).rgb;
         }
-    } else if (mode == 1) {
+    } else if (mode == 10) {
+        // ---- 内置 3D 明亮云端观景露台（晴朗晨空、流云、远山层峦、石柱回廊、水景倒影与绿植景物） ----
+        float3 sunDir = normalize(float3(-0.54, 0.40, -0.74));
         float h = clamp(d.y, -1.0, 1.0);
-        float3 zenith = float3(0.04, 0.07, 0.15);
-        float3 horiz  = float3(0.33, 0.43, 0.60);
-        float3 ground = float3(0.045, 0.045, 0.055);
-        float t = saturate(h * 1.6);
-        float3 sky = lerp(horiz, zenith, pow(t, 0.6));
-        // 地平线处两侧取同一颜色，向下用更缓的幂次过渡到地面，衔接不断层
-        float hb = saturate(-h * 2.2);
-        float3 below = lerp(horiz * 0.92, ground, pow(hb, 0.75));
-        rgb = (h >= 0.0) ? sky : below;
-        float3 sunDir = normalize(float3(-0.45, 0.55, -0.70));
-        float sd = saturate(dot(d, sunDir));
-        rgb += float3(1.00, 0.85, 0.60) * pow(sd, 200.0) * 1.5;
-        rgb += float3(0.50, 0.55, 0.70) * pow(sd, 6.0) * 0.22;
-        // 角向特征：星空 + 地面网格（用于确认背景是否世界锁定/随头旋转）
-        if (h > 0.02) {
-            float3 sp = d * 200.0;
-            float3 cell = floor(sp);
-            float3 f = frac(sp) - 0.5;
-            float hh = frac(sin(dot(cell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
-            if (hh > 0.982 && dot(f, f) < 0.10)
-                rgb += float3(0.85, 0.90, 1.00) * saturate(h * 3.0) * 0.9;
+
+        // 1) 晴朗偏亮的暖晨天空渐变 + 柔和太阳与光晕
+        float3 zenithCol = float3(0.50, 0.72, 0.94);
+        float3 midSkyCol = float3(0.76, 0.87, 0.96);
+        float3 horizCol  = float3(0.94, 0.92, 0.88);
+        float3 lowSkyCol = float3(0.84, 0.87, 0.90);
+        float3 sky = (h >= 0.0)
+            ? lerp(horizCol, lerp(midSkyCol, zenithCol, pow(saturate(h), 0.72)), pow(saturate(h), 0.48))
+            : lerp(horizCol, lowSkyCol, pow(saturate(-h), 0.65));
+
+        float sunDot = saturate(dot(d, sunDir));
+        float sunGlow = pow(sunDot, 10.0) * 0.24 + pow(sunDot, 96.0) * 0.42;
+        float sunDisc = smoothstep(0.9985, 0.9994, sunDot);
+        sky += float3(1.00, 0.94, 0.82) * (sunGlow + sunDisc * 0.55);
+
+        // 2) 多层柔和日光积云（高空缓慢飘动）
+        if (d.y > 0.025) {
+            float tC1 = 26.0 / max(d.y, 0.03);
+            float2 cUV1 = (eyePos.xz + d.xz * tC1) * 0.018 + float2(timeSec * 0.0045, timeSec * 0.0018);
+            float cn1 = 0.50 * sin(cUV1.x * 2.1 + cos(cUV1.y * 1.9))
+                      + 0.30 * cos(cUV1.x * 4.7 - cUV1.y * 3.8 + 1.1)
+                      + 0.20 * sin(cUV1.x * 9.3 + cUV1.y * 8.1);
+            float cloud1 = smoothstep(0.18, 0.72, cn1 * 0.5 + 0.5) * smoothstep(0.025, 0.16, d.y) * smoothstep(0.95, 0.35, d.y);
+
+            float tC2 = 44.0 / max(d.y, 0.04);
+            float2 cUV2 = (eyePos.xz + d.xz * tC2) * 0.011 + float2(-timeSec * 0.0025, timeSec * 0.0032) + float2(3.7, -2.1);
+            float cn2 = 0.55 * cos(cUV2.x * 2.5 + sin(cUV2.y * 2.3))
+                      + 0.45 * sin(cUV2.x * 5.4 + cUV2.y * 4.9);
+            float cloud2 = smoothstep(0.24, 0.78, cn2 * 0.5 + 0.5) * smoothstep(0.04, 0.22, d.y) * smoothstep(0.96, 0.40, d.y);
+
+            float3 cloudLit = lerp(float3(0.95, 0.96, 0.98), float3(1.00, 0.97, 0.91), pow(sunDot, 2.0) * 0.6);
+            float3 cloudShd = float3(0.76, 0.83, 0.91);
+            float3 cCol1 = lerp(cloudShd, cloudLit, saturate(0.55 + 0.45 * sunDot + 0.20 * cn1));
+            sky = lerp(sky, cloudLit * 0.98, cloud2 * 0.42);
+            sky = lerp(sky, cCol1, cloud1 * 0.68);
         }
-        // 下半部分只保留平滑渐变（原来叠加的地面网格已去掉）
+
+        // 3) 360° 远景层峦群山与晨雾（远山青蓝 + 中景翠灰 + 阳面微光）
+        float az = atan2(d.x, -d.z);
+        float ridgeFar = 0.075 + 0.042 * sin(az * 3.0 + 0.6) + 0.024 * cos(az * 7.0 - 1.2)
+                       + 0.012 * sin(az * 13.0 + 2.4) + 0.006 * cos(az * 23.0);
+        float ridgeMid = 0.042 + 0.028 * cos(az * 4.0 - 0.9) + 0.016 * sin(az * 9.0 + 0.5)
+                       + 0.008 * cos(az * 17.0 - 1.7);
+        float ridgeNear = 0.018 + 0.014 * sin(az * 5.0 + 1.8) + 0.009 * cos(az * 11.0 + 0.3);
+
+        rgb = sky;
+        if (d.y < ridgeFar + 0.008) {
+            float mFar = smoothstep(ridgeFar + 0.006, ridgeFar - 0.004, d.y);
+            float slopeF = cos(az * 3.0 + 0.6) * 0.5 + 0.5;
+            float3 farCol = lerp(float3(0.68, 0.78, 0.88), float3(0.84, 0.88, 0.92), saturate(0.45 + 0.35 * slopeF + 0.25 * sunDot));
+            float mistF = smoothstep(-0.02, ridgeFar, d.y);
+            rgb = lerp(rgb, lerp(horizCol, farCol, 0.35 + 0.65 * mistF), mFar);
+        }
+        if (d.y < ridgeMid + 0.006) {
+            float mMid = smoothstep(ridgeMid + 0.005, ridgeMid - 0.003, d.y);
+            float slopeM = sin(az * 4.0 - 0.9) * 0.5 + 0.5;
+            float3 midCol = lerp(float3(0.54, 0.66, 0.74), float3(0.72, 0.79, 0.76), saturate(0.40 + 0.40 * slopeM + 0.20 * sunDot));
+            float mistM = smoothstep(-0.01, ridgeMid, d.y);
+            rgb = lerp(rgb, lerp(horizCol, midCol, 0.42 + 0.58 * mistM), mMid);
+        }
+        if (d.y < ridgeNear + 0.005) {
+            float mNear = smoothstep(ridgeNear + 0.004, ridgeNear - 0.002, d.y);
+            float3 nearCol = lerp(float3(0.44, 0.58, 0.52), float3(0.62, 0.72, 0.60), saturate(0.50 + 0.35 * sunDot));
+            rgb = lerp(rgb, lerp(float3(0.82, 0.86, 0.85), nearCol, 0.72), mNear);
+        }
+
+        // 4) 3D 立体露台地面（y = -1.65）：暖米石材圆台 + 环绕水景倒影池 + 低矮玻璃石材护栏
+        float bestT = 1e9;
+        float dyFloor = min(d.y, -0.0005);
+        float tFloor = (-1.65 - eyePos.y) / dyFloor;
+        if (d.y < -0.001 && tFloor > 0.05) {
+            float3 pFloor = eyePos + d * tFloor;
+            float2 xz = pFloor.xz;
+            float rFloor = length(xz);
+            float2 fwXZ = max(fwidth(xz), float2(1e-4, 1e-4));
+            float maxFw = max(fwXZ.x, fwXZ.y);
+            float fwRF = max(fwidth(rFloor), 1e-4);
+
+            if (rFloor < 8.4) {
+                bestT = tFloor;
+                // 内圈暖米洞石露台（R <= 5.4m）与外圈石步道（R = 7.4..8.4m）
+                float2 tileG = abs(frac(xz * 0.85 - 0.5) - 0.5) / (fwXZ * 0.85);
+                float tileLine = (1.0 - saturate(min(tileG.x, tileG.y) - 0.25)) * saturate(1.0 - maxFw * 2.4);
+                float stoneTex = 0.5 + 0.25 * sin(xz.x * 3.7 + cos(xz.y * 4.1)) + 0.25 * cos(xz.x * 8.3 - xz.y * 7.9);
+                float3 stoneCol = lerp(float3(0.86, 0.84, 0.79), float3(0.92, 0.90, 0.86), stoneTex * 0.65);
+                stoneCol = lerp(stoneCol, float3(0.75, 0.72, 0.67), tileLine * 0.35);
+
+                // 露台中心淡雅石材圆环饰纹（R = 2.6m, 5.25m）
+                float ringIn = 1.0 - smoothstep(0.025, 0.025 + fwRF * 1.5, abs(rFloor - 2.6));
+                float ringRim = 1.0 - smoothstep(0.09, 0.09 + fwRF * 1.5, abs(rFloor - 5.35));
+                stoneCol = lerp(stoneCol, float3(0.76, 0.73, 0.66), ringIn * 0.45);
+                stoneCol = lerp(stoneCol, float3(0.80, 0.77, 0.72), ringRim * 0.55);
+
+                // 环形静水倒影池（R = 5.45m .. 7.35m）：柔和微波 + 真实反射天空与阳光
+                float inPool = smoothstep(5.40, 5.52, rFloor) * smoothstep(7.42, 7.28, rFloor);
+                if (inPool > 0.001) {
+                    float rip = sin(rFloor * 14.0 - timeSec * 1.4) * 0.008
+                              + cos(xz.x * 7.5 + xz.y * 6.2 + timeSec * 1.1) * 0.006;
+                    float3 wN = normalize(float3(rip, 1.0, rip * 0.8));
+                    float3 reflD = reflect(d, wN);
+                    float reflH = saturate(reflD.y);
+                    float3 reflSky = lerp(horizCol, zenithCol, pow(reflH, 0.55));
+                    float reflSun = pow(saturate(dot(reflD, sunDir)), 48.0) * 0.55;
+                    float fresnel = 0.25 + 0.75 * pow(1.0 - saturate(dot(-d, wN)), 3.2);
+                    float3 waterDeep = float3(0.46, 0.66, 0.74);
+                    float3 waterCol = lerp(waterDeep, reflSky, saturate(fresnel * 0.78 + 0.18)) + float3(1.0, 0.95, 0.84) * reflSun;
+                    stoneCol = lerp(stoneCol, waterCol, inPool);
+                }
+
+                // 柔和太阳光落影（给左右两处绿植花坛与柱列底部增加接触阴影）
+                float shL = exp(-dot(xz - float2(-4.2, -4.5), xz - float2(-4.2, -4.5)) * 0.55);
+                float shR = exp(-dot(xz - float2( 4.3, -4.3), xz - float2( 4.3, -4.3)) * 0.55);
+                float shBL = exp(-dot(xz - float2(-5.4, 2.2), xz - float2(-5.4, 2.2)) * 0.65);
+                float shBR = exp(-dot(xz - float2( 5.4, 2.4), xz - float2( 5.4, 2.4)) * 0.65);
+                stoneCol *= (1.0 - saturate(shL + shR + shBL + shBR) * 0.20);
+
+                float edgeFade = smoothstep(8.4, 8.15, rFloor);
+                float distF = length(pFloor - eyePos);
+                float fogF = exp(-distF * 0.025);
+                rgb = lerp(rgb, lerp(horizCol, stoneCol, fogF), edgeFade);
+            } else {
+                // 露台外的广阔云海/晨雾谷地
+                float distF = length(pFloor - eyePos);
+                float mist = exp(-distF * 0.032);
+                float2 vUV = xz * 0.05 + float2(timeSec * 0.008, 0.0);
+                float vCloud = 0.5 + 0.5 * sin(vUV.x * 1.7 + cos(vUV.y * 1.5));
+                float3 valleyCol = lerp(float3(0.84, 0.89, 0.93), float3(0.95, 0.94, 0.92), vCloud * 0.55);
+                rgb = lerp(horizCol, valleyCol, saturate(mist * 0.55 + 0.35));
+            }
+        }
+
+        // 5) 3D 立体建筑柱廊与顶环凉棚（R = 7.8m，12 根浅米色建筑立柱 + 顶部采光环梁）
+        // 顶部采光环梁（y = 3.1m，R = 7.45..8.15m）
+        if (abs(d.y) > 0.001) {
+            float tRoof = (3.10 - eyePos.y) / d.y;
+            if (tRoof > 0.1 && tRoof < bestT) {
+                float3 pR = eyePos + d * tRoof;
+                float rR = length(pR.xz);
+                if (rR >= 7.35 && rR <= 8.20) {
+                    bestT = tRoof;
+                    float angR = atan2(pR.x, -pR.z);
+                    float slat = smoothstep(0.2, 0.8, 0.5 + 0.5 * cos(angR * 48.0));
+                    float3 beamCol = lerp(float3(0.84, 0.81, 0.76), float3(0.93, 0.91, 0.88), slat * 0.45);
+                    rgb = lerp(horizCol, beamCol, exp(-tRoof * 0.02));
+                }
+            }
+        }
+
+        // 12 根环形立体石柱（真实射线-圆柱求交，均匀分布在 R = 7.8m，避开正前方视角）
+        for (int ci = 0; ci < 12; ci++) {
+            float ca = ((float)ci + 0.5) * (6.2831853 / 12.0);
+            float2 cCenter = float2(sin(ca) * 7.8, -cos(ca) * 7.8);
+            float2 oc = eyePos.xz - cCenter;
+            float aC = dot(d.xz, d.xz);
+            if (aC > 1e-6) {
+                float bC = dot(oc, d.xz);
+                float cC = dot(oc, oc) - 0.17 * 0.17;
+                float disc = bC * bC - aC * cC;
+                if (disc > 0.0) {
+                    float tCol = (-bC - sqrt(disc)) / aC;
+                    if (tCol > 0.1 && tCol < bestT) {
+                        float yCol = eyePos.y + d.y * tCol;
+                        if (yCol >= -1.65 && yCol <= 3.10) {
+                            bestT = tCol;
+                            float3 pC = eyePos + d * tCol;
+                            float3 nC = normalize(float3(pC.x - cCenter.x, 0.0, pC.z - cCenter.y));
+                            float ndl = saturate(dot(nC, sunDir));
+                            float rim = pow(1.0 - saturate(dot(nC, -d)), 2.5);
+                            float baseBand = smoothstep(-1.35, -1.55, yCol) + smoothstep(2.85, 3.05, yCol);
+                            float3 colSurf = lerp(float3(0.76, 0.77, 0.79), float3(0.95, 0.93, 0.89), 0.35 + 0.65 * ndl);
+                            colSurf = lerp(colSurf, float3(0.84, 0.82, 0.78), saturate(baseBand) * 0.45);
+                            colSurf += float3(0.08, 0.09, 0.10) * rim;
+                            rgb = lerp(horizCol, colSurf, exp(-tCol * 0.022));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6) 露台周边 3D 景观绿植盆栽与雕塑景石（位于左右侧视野，不遮挡正中桌面）
+        // 4 组景观树冠/灌木 + 石质花盆（真实球体求交，带日光受光面与柔和投影）
+        float3 bushPos[6] = {
+            float3(-4.2, -0.58, -4.5), float3(-4.55, -0.82, -4.15),
+            float3( 4.3, -0.52, -4.3), float3( 4.65, -0.80, -3.95),
+            float3(-5.4, -0.68,  2.2), float3( 5.4,  -0.65,  2.4)
+        };
+        float bushRad[6] = { 0.62, 0.44, 0.66, 0.45, 0.58, 0.60 };
+        float3 potPos[4] = {
+            float3(-4.2, -1.32, -4.5), float3(4.3, -1.32, -4.3),
+            float3(-5.4, -1.35,  2.2), float3(5.4, -1.35,  2.4)
+        };
+
+        // 石质圆花盆
+        for (int pi = 0; pi < 4; pi++) {
+            float2 tsPot = IntersectSphere2(eyePos, d, potPos[pi], 0.42);
+            if (tsPot.x > 0.1 && tsPot.x < bestT) {
+                float3 pP = eyePos + d * tsPot.x;
+                if (pP.y >= -1.65 && pP.y <= -1.02) {
+                    bestT = tsPot.x;
+                    float3 nP = normalize(pP - potPos[pi]);
+                    float ndl = saturate(dot(nP, sunDir));
+                    float3 potCol = lerp(float3(0.68, 0.65, 0.60), float3(0.88, 0.85, 0.80), 0.30 + 0.70 * ndl);
+                    rgb = lerp(horizCol, potCol, exp(-tsPot.x * 0.025));
+                }
+            }
+        }
+        // 柔和层次绿植树冠
+        for (int bi = 0; bi < 6; bi++) {
+            float2 tsB = IntersectSphere2(eyePos, d, bushPos[bi], bushRad[bi]);
+            if (tsB.x > 0.1 && tsB.x < bestT) {
+                bestT = tsB.x;
+                float3 pB = eyePos + d * tsB.x;
+                float3 nB = normalize(pB - bushPos[bi]);
+                float leafTex = 0.5 + 0.28 * sin(pB.x * 16.0 + pB.z * 14.0) + 0.22 * cos(pB.y * 18.0 - pB.x * 11.0);
+                float ndl = saturate(dot(nB, sunDir) * 0.65 + 0.35);
+                float3 shadeLeaf = float3(0.28, 0.46, 0.34);
+                float3 litLeaf   = float3(0.56, 0.74, 0.46);
+                float3 bCol = lerp(shadeLeaf, litLeaf, saturate(ndl * 0.78 + leafTex * 0.25));
+                float rimB = pow(1.0 - saturate(dot(nB, -d)), 2.8);
+                bCol += float3(0.16, 0.20, 0.10) * rimB * ndl;
+                rgb = lerp(horizCol, bCol, exp(-tsB.x * 0.022));
+            }
+        }
+
+        // 7) 露台玻璃护栏（R = 7.65m，高度 y = -1.65 .. -0.82m，轻微晴空反光）
+        {
+            float aG = dot(d.xz, d.xz);
+            if (aG > 1e-6) {
+                float bG = dot(eyePos.xz, d.xz);
+                float cG = dot(eyePos.xz, eyePos.xz) - 7.65 * 7.65;
+                float discG = bG * bG - aG * cG;
+                if (discG > 0.0) {
+                    float tG = (-bG + sqrt(discG)) / aG;
+                    if (tG > 0.1 && tG < bestT) {
+                        float yG = eyePos.y + d.y * tG;
+                        if (yG >= -1.65 && yG <= -0.80) {
+                            float railTop = smoothstep(-0.86, -0.80, yG);
+                            float3 glassCol = lerp(float3(0.84, 0.91, 0.96), float3(0.76, 0.73, 0.68), railTop);
+                            float alphaG = lerp(0.18, 0.85, railTop);
+                            rgb = lerp(rgb, glassCol, alphaG);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (mode == 1) {
+        // ---- 3D 立体宇宙星空（多层视差星海 + 银河星云 + 立体环状巨行星 + 蔚蓝星球与卫星） ----
+        // 1) 深空夜蓝/玄黑渐变 + 斜向银河星云带
+        float3 spaceCol = lerp(float3(0.012, 0.017, 0.036), float3(0.004, 0.007, 0.018), saturate(d.y * 0.5 + 0.5));
+        float3 galN = normalize(float3(0.32, 0.78, 0.54));
+        float galLat = dot(d, galN);
+        float band = exp(-galLat * galLat * 10.5);
+        float n1 = 0.5 + 0.5 * sin(d.x * 4.3 + d.z * 3.1 + sin(d.y * 5.2) * 0.8);
+        float n2 = 0.5 + 0.5 * cos(d.x * 7.7 - d.y * 6.4 + d.z * 5.3);
+        float n3 = 0.5 + 0.5 * sin(d.z * 11.5 + d.y * 9.2 - d.x * 8.1);
+        float neb = band * (0.45 * n1 + 0.35 * n2 + 0.20 * n3);
+        float dust = exp(-galLat * galLat * 46.0) * smoothstep(0.36, 0.84, n2 * 0.6 + n3 * 0.4);
+        float3 nebCol = lerp(float3(0.042, 0.068, 0.150), float3(0.072, 0.118, 0.195), n1)
+                      + float3(0.058, 0.032, 0.098) * (n2 * band);
+        spaceCol += nebCol * neb * 0.52;
+        spaceCol *= (1.0 - dust * 0.36);
+
+        // 2) 3D 立体多层视差星海（R = 25m 近景 / R = 80m 中景 / 无穷远星海）
+        float2 tsNear = IntersectSphere2(eyePos, d, float3(0.0, 0.0, 0.0), 25.0);
+        float3 dirNear = normalize(eyePos + d * max(tsNear.y, 1.0));
+        float2 tsMid  = IntersectSphere2(eyePos, d, float3(0.0, 0.0, 0.0), 80.0);
+        float3 dirMid  = normalize(eyePos + d * max(tsMid.y, 1.0));
+
+        spaceCol += StarLayer(dirNear, 40.0,  0.966, timeSec, 0.16,  88.0) * 0.82;
+        spaceCol += StarLayer(dirMid,  92.0,  0.954, timeSec, 0.12, 118.0) * 0.54;
+        spaceCol += StarLayer(d,       180.0, 0.942, timeSec, 0.08, 140.0) * (0.36 + band * 0.26);
+
+        rgb = spaceCol;
+
+        // 统一宇宙主光源方向（前左上方照射，产生清晰立体明暗交界与行星环投影）
+        float3 sunDir = normalize(float3(-0.58, 0.46, 0.67));
+
+        // 3) 3D 立体土星风格环状气态巨行星（右上方偏侧，避开正中桌面）
+        float3 P1 = float3(6.8, 3.4, -14.5);
+        float  R1 = 2.15;
+        float3 ringN = normalize(float3(0.22, 0.92, 0.31));
+        float2 tsP1 = IntersectSphere2(eyePos, d, P1, R1);
+        bool hitP1 = (tsP1.x > 0.0);
+
+        // 倾斜行星环平面求交（内外径 1.35R .. 2.35R）
+        bool hitRing = false;
+        float tRing = 1e9;
+        float3 ringCol = float3(0.0, 0.0, 0.0);
+        float ringAlpha = 0.0;
+        float rDenom = dot(d, ringN);
+        if (abs(rDenom) > 1e-4) {
+            float tr = dot(P1 - eyePos, ringN) / rDenom;
+            if (tr > 0.0) {
+                float3 pr = eyePos + d * tr;
+                float rDist = length(pr - P1);
+                float rIn = 1.35 * R1;
+                float rOut = 2.35 * R1;
+                if (rDist >= rIn && rDist <= rOut) {
+                    hitRing = true;
+                    tRing = tr;
+                    float u = (rDist - rIn) / (rOut - rIn);
+                    float edgeFade = smoothstep(0.0, 0.05, u) * smoothstep(1.0, 0.94, u);
+                    // 卡西尼环缝 + 多层细环纹
+                    float cassini = 1.0 - 0.88 * exp(-pow((u - 0.655) / 0.028, 2.0));
+                    float ringlets = 0.72 + 0.18 * sin(u * 48.0) + 0.10 * cos(u * 114.0);
+                    float3 baseRing = lerp(float3(0.84, 0.77, 0.64), float3(0.66, 0.58, 0.48), u);
+                    // 行星本体投射到光环上的真实阴影
+                    float3 toP1 = P1 - pr;
+                    float projSun = dot(toP1, sunDir);
+                    float ringLit = 1.0;
+                    if (projSun > 0.0) {
+                        float perpD = length(toP1 - sunDir * projSun);
+                        ringLit = smoothstep(R1 * 0.94, R1 * 1.05, perpD);
+                    }
+                    ringCol = baseRing * (0.14 + 0.82 * ringLit);
+                    ringAlpha = saturate(edgeFade * cassini * ringlets * 0.76);
+                }
+            }
+        }
+
+        float3 p1Shade = float3(0.0, 0.0, 0.0);
+        if (hitP1) {
+            float3 pHit = eyePos + d * tsP1.x;
+            float3 n = normalize(pHit - P1);
+            float lat = dot(n, ringN);
+            float turb = 0.032 * sin(dot(n, float3(7.0, 3.0, 9.0)) * 2.5)
+                       + 0.016 * cos(dot(n, float3(-5.0, 8.0, 4.0)) * 5.0);
+            float bLat = lat + turb;
+            float b1 = 0.5 + 0.5 * sin(bLat * 18.0);
+            float b2 = 0.5 + 0.5 * cos(bLat * 34.0 + 1.2);
+            float3 pCol = lerp(float3(0.70, 0.56, 0.41), float3(0.90, 0.82, 0.66), b1);
+            pCol = lerp(pCol, float3(0.60, 0.47, 0.35), b2 * 0.32 * smoothstep(0.1, 0.75, abs(lat)));
+            // 光环在行星表面投射的微弱阴影
+            float ringSh = 1.0;
+            float sdDen = dot(sunDir, ringN);
+            if (abs(sdDen) > 1e-4) {
+                float tsh = dot(P1 - pHit, ringN) / sdDen;
+                if (tsh > 0.0) {
+                    float rs = length((pHit + sunDir * tsh) - P1);
+                    if (rs >= 1.35 * R1 && rs <= 2.35 * R1) ringSh = 0.72;
+                }
+            }
+            float ndl = saturate(dot(n, sunDir));
+            float diff = pow(ndl, 0.85) * ringSh;
+            float ndv = saturate(dot(n, -d));
+            float fres = pow(1.0 - ndv, 3.2);
+            p1Shade = pCol * (0.045 + 0.84 * diff) + float3(0.94, 0.79, 0.54) * fres * (0.10 + 0.34 * ndl);
+        }
+
+        // 正确处理行星本体与光环的前后遮挡深度
+        if (hitP1) {
+            rgb = p1Shade;
+            if (hitRing && tRing < tsP1.x) {
+                rgb = lerp(rgb, ringCol, ringAlpha);
+            }
+        } else if (hitRing) {
+            rgb = lerp(rgb, ringCol, ringAlpha);
+        }
+
+        // 4) 3D 立体蔚蓝星球 + 伴行银灰小卫星（左上方偏侧）
+        float3 P2 = float3(-7.4, 2.3, -15.5);
+        float  R2 = 1.45;
+        float2 tsP2 = IntersectSphere2(eyePos, d, P2, R2);
+        bool hitP2 = (tsP2.x > 0.0);
+
+        // 蔚蓝星球外层微弱大气辉光
+        if (!hitP2) {
+            float3 toP2 = P2 - eyePos;
+            float proj2 = dot(toP2, d);
+            if (proj2 > 0.0) {
+                float perp2 = length(toP2 - d * proj2);
+                float halo = exp(-max(perp2 / R2 - 1.0, 0.0) * 14.0) * smoothstep(1.25 * R2, R2, perp2);
+                rgb += float3(0.16, 0.44, 0.88) * halo * 0.22;
+            }
+        } else {
+            float3 pHit = eyePos + d * tsP2.x;
+            float3 n = normalize(pHit - P2);
+            float landN = sin(n.x * 3.8 + n.z * 2.9) * cos(n.y * 4.2 - n.x * 2.1)
+                        + 0.45 * sin(n.x * 8.5 - n.y * 6.3 + n.z * 7.1);
+            float landMask = smoothstep(0.18, 0.52, landN);
+            float3 ocean = lerp(float3(0.05, 0.16, 0.36), float3(0.09, 0.30, 0.56), saturate(0.5 + 0.5 * n.y));
+            float3 land  = lerp(float3(0.16, 0.34, 0.30), float3(0.32, 0.42, 0.34), saturate(landN));
+            float3 surf  = lerp(ocean, land, landMask * 0.65);
+            float cloudN = 0.5 + 0.5 * sin(n.y * 9.5 + sin(n.x * 5.2 + n.z * 4.7) * 1.4)
+                         * cos(n.x * 6.1 - n.z * 5.8 + timeSec * 0.015);
+            float clouds = smoothstep(0.56, 0.85, cloudN);
+            surf = lerp(surf, float3(0.84, 0.90, 0.96), clouds * 0.58);
+            float ndl = saturate(dot(n, sunDir));
+            float ndv = saturate(dot(n, -d));
+            float fres = pow(1.0 - ndv, 2.7);
+            float spec = pow(saturate(dot(reflect(-sunDir, n), -d)), 24.0) * (1.0 - landMask) * (1.0 - clouds) * 0.24;
+            rgb = surf * (0.04 + 0.82 * ndl) + float3(0.55, 0.78, 1.00) * spec
+                + float3(0.24, 0.58, 1.00) * fres * (0.18 + 0.62 * ndl);
+        }
+
+        // 伴行 3D 银灰小卫星（深度优先遮挡远景星球）
+        float3 P3 = float3(-5.1, 3.5, -13.2);
+        float  R3 = 0.36;
+        float2 tsP3 = IntersectSphere2(eyePos, d, P3, R3);
+        if (tsP3.x > 0.0 && (!hitP2 || tsP3.x < tsP2.x)) {
+            float3 pHit = eyePos + d * tsP3.x;
+            float3 n = normalize(pHit - P3);
+            float m1 = 0.5 + 0.5 * sin(n.x * 9.0 + n.y * 7.0) * cos(n.z * 8.0 - n.x * 5.0);
+            float m2 = 0.5 + 0.5 * sin(n.x * 21.0 - n.y * 17.0 + n.z * 19.0);
+            float3 moonAlb = lerp(float3(0.46, 0.48, 0.52), float3(0.76, 0.78, 0.82), m1 * 0.70 + m2 * 0.30);
+            float ndl = saturate(dot(n, sunDir));
+            float ndv = saturate(dot(n, -d));
+            float fres = pow(1.0 - ndv, 3.5);
+            rgb = moonAlb * (0.045 + 0.85 * ndl) + float3(0.70, 0.76, 0.86) * fres * 0.08 * ndl;
+        }
     } else {
         float t = saturate(d.y * 0.5 + 0.5);
         float3 top = float3(0.020, 0.028, 0.055);
@@ -299,14 +726,16 @@ static bool Compile(const char* src, const char* entry, const char* target, ID3D
 static bool IsGlassesOutputDesc(const DXGI_OUTPUT_DESC& od) {
     int ow = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
     int oh = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
-    if ((ow == 3200 && oh == 1600) || (ow == 1600 && oh == 3200)) return true;
+    if ((ow == 3200 && oh == 1600) || (ow == 1600 && oh == 3200) ||
+        (ow == 3840 && (oh == 1080 || oh == 1200))) return true;
     auto hasToken = [](const wchar_t* s) -> bool {
         if (!s || !s[0]) return false;
         std::wstring u(s);
         for (size_t i = 0; i < u.size(); i++) u[i] = (wchar_t)towupper(u[i]);
         return u.find(L"HUAWEI") != std::wstring::npos ||
                u.find(L"HWV") != std::wstring::npos ||
-               u.find(L"AV03") != std::wstring::npos;
+               u.find(L"AV03") != std::wstring::npos ||
+               arglasses::IsArMonitorId(u);
     };
     if (hasToken(od.DeviceName)) return true;
     DISPLAY_DEVICEW dd; ZeroMemory(&dd, sizeof(dd)); dd.cb = sizeof(dd);
@@ -656,8 +1085,10 @@ void DmGfx::BlitEyeToRT(uint32_t dstX, uint32_t dstW, uint32_t dstH, const float
 }
 
 void DmGfx::DrawBackground(int mode, float brightness, const Vec3& right, const Vec3& up, const Vec3& fwd,
-                           float tanX, float tanY, ID3D11ShaderResourceView* pano) {
+                           float tanX, float tanY, ID3D11ShaderResourceView* pano,
+                           const Vec3& eyePos, float timeSec) {
     DmCB c;
+    ZeroMemory(&c, sizeof(c));
     memcpy(c.vp, g_vp, sizeof(c.vp));
     c.tint[0] = c.tint[1] = c.tint[2] = c.tint[3] = 1.0f;
     c.uv[0] = 0; c.uv[1] = 0; c.uv[2] = 1; c.uv[3] = 1;
@@ -665,6 +1096,7 @@ void DmGfx::DrawBackground(int mode, float brightness, const Vec3& right, const 
     c.rayY[0] = up.x; c.rayY[1] = up.y; c.rayY[2] = up.z; c.rayY[3] = tanY;
     c.fwd[0] = fwd.x; c.fwd[1] = fwd.y; c.fwd[2] = fwd.z; c.fwd[3] = (float)mode;
     c.p[0] = brightness; c.p[1] = 0; c.p[2] = 0; c.p[3] = 0;
+    c.eye[0] = eyePos.x; c.eye[1] = eyePos.y; c.eye[2] = eyePos.z; c.eye[3] = timeSec;
     D3D11_MAPPED_SUBRESOURCE ms;
     if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
         memcpy(ms.pData, &c, sizeof(c));

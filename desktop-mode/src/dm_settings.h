@@ -58,6 +58,7 @@ struct DmSettings {
     float opacity;              // 0.1..1
     float tiltDeg;              // 下倾角 0..15
     int   keepLevel;            // 1 = 忽略头部 roll，桌面保持水平
+    int   spatialCursor;        // 1 = 启用空间自由鼠标指针（跨屏/拖拽缩放监控窗）
     float fovBaseDeg;           // scale=1 时的水平视场角
     float ipdMm;                // 瞳距（mm）
     float fovTanX, fovTanY;     // 每眼半视角（tan 值；1.0 = 90°）
@@ -167,6 +168,9 @@ struct DmSettings {
     int   hudKeys;              // 快捷键提示
     int   hudFontPx;
     float hudDistance;
+    float hudPanX;              // 监控窗口水平弧面偏移（米，-5.0 ~ 5.0）
+    float hudPanY;              // 监控窗口竖直偏移（米，-3.0 ~ 3.0）
+    float hudScale;             // 监控窗口缩放倍率（0.45 ~ 2.50）
     // [advanced]
     int   srgb;                 // 1 = 渲染目标用 _SRGB
     int   capFpsLimit;          // 0 = 不限制

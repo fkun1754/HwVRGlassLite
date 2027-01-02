@@ -71,9 +71,10 @@ struct DmGfx {
                  float mx = 0, float my = 0, float dx = 0, float dy = 0, float rotRad = 0.0f);
     void EndEye();
 
-    // 背景：dirBasis 用眼的旋转（eye→world 的三个轴）
+    // 背景：dirBasis 用眼的旋转（eye→world 的三个轴），eyePos 为当前眼真实 3D 世界坐标
     void DrawBackground(int mode, float brightness, const Vec3& right, const Vec3& up, const Vec3& fwd,
-                        float tanX, float tanY, ID3D11ShaderResourceView* pano);
+                        float tanX, float tanY, ID3D11ShaderResourceView* pano,
+                        const Vec3& eyePos = Vec3(0, 0, 0), float timeSec = 0.0f);
     // 摄像头双目透视背景（GPU 实时鱼眼去畸变 + 立体校正 + IPD 重投影 + 3DoF ATW）
     void DrawPassthrough(ID3D11ShaderResourceView* camSrv, const DmPassParams& params);
     // 贴图四边形（世界坐标顶点）

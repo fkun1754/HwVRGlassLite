@@ -69,7 +69,17 @@ static void DumpRegKey(FILE* out, HKEY root, const wchar_t* rootName, const wcha
 }
 
 static void DumpHuaweiUsbHid(FILE* out) {
-    AppendUtf8File(out, L"=== 华为 USB / HID 设备 (VID_12D1) ===\r\n");
+    AppendUtf8File(out, L"=== CV10 / AR 头显 USB / HID 设备 ===\r\n");
+    {
+        arglasses::DeviceInfo arInfo{};
+        if (arglasses::FindConnectedDevice(&arInfo)) {
+            arglasses::DisplayInfo adi = arglasses::FindDisplay();
+            AppendUtf8File(out, Fmt(L"  [AR] %s (VID=0x%04X PID=0x%04X) | Display=%d (%dx%d@%dHz 3D=%d)\r\n",
+                                    arInfo.displayNameW ? arInfo.displayNameW : L"AR Glasses",
+                                    (unsigned)arInfo.vid, (unsigned)arInfo.pid,
+                                    adi.found ? 1 : 0, adi.w, adi.h, adi.hz, adi.is3D ? 1 : 0));
+        }
+    }
     // 1) HID 接口
     HMODULE hid = LoadLibraryW(L"hid.dll");
     int hidCnt = 0;
@@ -164,7 +174,7 @@ static void DumpDisplaysAndGpus(FILE* out) {
 static void DumpProcesses(FILE* out) {
     AppendUtf8File(out, L"=== 相关运行进程 ===\r\n");
     const wchar_t* names[] = {
-        L"HwVRGlassLite.exe", L"HwVRDesktop.exe", L"HwPCVRAssistant.exe",
+        L"XGlassDesktop.exe", L"DesktopMode.exe", L"HwVRGlassLite.exe", L"HwVRDesktop.exe", L"HwPCVRAssistant.exe",
         L"steam.exe", L"vrmonitor.exe", L"vrserver.exe", L"vrcompositor.exe", L"vrdashboard.exe"
     };
     for (auto* n : names) {
@@ -212,7 +222,7 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
     GetLocalTime(&st);
     std::wstring stamp = Fmt(L"%04u%02u%02u-%02u%02u%02u",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    std::wstring defaultName = L"HwVRGlassLite-Diag-" + stamp + L".zip";
+    std::wstring defaultName = L"XGlassDesktop-Diag-" + stamp + L".zip";
 
     wchar_t desk[MAX_PATH] = {0};
     SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk);
@@ -228,7 +238,7 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
         ofn.lpstrFile = buf;
         ofn.nMaxFile = MAX_PATH;
         ofn.lpstrDefExt = L"zip";
-        ofn.lpstrTitle = L"导出 HwVRGlassLite 诊断日志包";
+        ofn.lpstrTitle = L"导出 XGlassDesktop 诊断日志包";
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
         if (!GetSaveFileNameW(&ofn)) {
             outSummary = L"已取消导出诊断日志。";
@@ -239,7 +249,7 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
 
     wchar_t tmpRoot[MAX_PATH] = {0};
     GetTempPathW(MAX_PATH, tmpRoot);
-    std::wstring stage = std::wstring(tmpRoot) + L"HwVRGlassLite_Diag_" + stamp;
+    std::wstring stage = std::wstring(tmpRoot) + L"XGlassDesktop_Diag_" + stamp;
     CreateDirectoryW(stage.c_str(), NULL);
 
     // 1) 生成 01_system_summary.txt
@@ -248,7 +258,7 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
     if (f) {
         const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
         fwrite(bom, 1, 3, f);
-        AppendUtf8File(f, Fmt(L"HwVRGlassLite 全面诊断报告 (v%s)\r\n采集时间: %04u-%02u-%02u %02u:%02u:%02u\r\n\r\n",
+        AppendUtf8File(f, Fmt(L"XGlassDesktop 全面诊断报告 (v%s)\r\n采集时间: %04u-%02u-%02u %02u:%02u:%02u\r\n\r\n",
                               kClientVer, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond));
 
         std::wstring osName = ReadRegStr(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"ProductName", L"Windows");
@@ -281,6 +291,8 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
 
         AppendUtf8File(f, L"=== 关键注册表 ===\r\n");
         DumpRegKey(f, HKEY_CURRENT_USER,  L"HKCU", L"SOFTWARE\\HuaweiPCVRAssistant");
+        DumpRegKey(f, HKEY_LOCAL_MACHINE, L"HKLM", L"SOFTWARE\\XGlassDesktop");
+        DumpRegKey(f, HKEY_LOCAL_MACHINE, L"HKLM", L"SOFTWARE\\HWlite");
         DumpRegKey(f, HKEY_LOCAL_MACHINE, L"HKLM", L"SOFTWARE\\HwVRGlassLite");
         DumpRegKey(f, HKEY_CURRENT_USER,  L"HKCU", L"SOFTWARE\\Valve\\Steam");
         fclose(f);
@@ -303,6 +315,7 @@ static bool ExportBundle(HWND owner, bool interactive, std::wstring& outZipPath,
         { drvDir + L"\\haptic_patch.ini",            L"haptic_patch.ini",            128 * 1024 },
         { drvDir + L"\\cam_patch.ini",               L"cam_patch.ini",               128 * 1024 },
         { drvDir + L"\\vrglass-handler.xml",         L"vrglass-handler.xml",         256 * 1024 },
+        { base   + L"\\XGlassDesktop.ini",           L"XGlassDesktop.ini",           128 * 1024 },
         { base   + L"\\HwVRGlassLite.ini",           L"HwVRGlassLite.ini",           128 * 1024 },
         { base   + L"\\pose.ini",                    L"pose.ini",                    128 * 1024 },
         { base   + L"\\dimmer.log",                  L"dimmer.log",                  256 * 1024 },

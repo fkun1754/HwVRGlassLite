@@ -153,10 +153,21 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
         float ePitch = hp - actualPitch;
         float mag = sqrtf(eYaw * eYaw + ePitch * ePitch);
 
-        float trigDeg = st.followRangeDeg > 0.5f ? st.followRangeDeg : 0.5f;
+        float trigDeg = 0.15f;
+        float hdDeg   = 0.05f;
+        if (st.followRangeDeg <= 0.05f) {
+            // 0° 模式：仅保留用于排除静态微抖动的极小触发范围，转头立即平滑跟随、静止无微抖
+            trigDeg = 0.15f;
+            hdDeg   = 0.05f;
+        } else {
+            trigDeg = st.followRangeDeg;
+            hdDeg   = (st.holdDeg > 0.0f && st.holdDeg < 0.8f) ? st.holdDeg : 0.6f;
+            float maxHd = trigDeg * 0.45f;
+            if (hdDeg > maxHd) hdDeg = maxHd;
+            if (hdDeg < 0.05f) hdDeg = 0.05f;
+        }
         float trig = Rad(trigDeg);          // 超过这个范围才跟随
-        float hdDeg = (st.holdDeg > 0.0f && st.holdDeg < 0.8f) ? st.holdDeg : 0.6f;
-        float hd   = Rad(hdDeg);            // 收敛到视角中心 0.6° 内再停，避免停偏
+        float hd   = Rad(hdDeg);            // 滞回收敛停止阈值，避免停偏与卡滞
 
         // 头部角速度（settle>0 时用来判断"停稳了没有"）
         float headRate = 0.0f;
@@ -204,6 +215,11 @@ DmPose DmScene::Update(float dt, const Vec3& headPos, const Quat& headRot, const
         out.rot = QSlerp(fromPose.rot, target.rot, s);
     } else {
         transT = 1.0f;
+    }
+    if (st.keepLevel != 0) {
+        float oy = 0.0f, op = 0.0f, orr = 0.0f;
+        DmHeadYawPitchRoll(out.rot, &oy, &op, &orr);
+        out.rot = QuatFromYawPitchRoll(oy, op, 0.0f);
     }
     shown = out;
     shownValid = true;

@@ -192,30 +192,29 @@ static void PwApply(HWND h) {
 static LRESULT CALLBACK PoseWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
-        HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH, L"Microsoft YaHei UI");
-        Mk(h, L"BUTTON", L"左手", BS_AUTORADIOBUTTON | WS_GROUP, 20, 14, 84, 22, IDC_PW_L, f);
-        Mk(h, L"BUTTON", L"右手", BS_AUTORADIOBUTTON, 112, 14, 84, 22, IDC_PW_R, f);
+        EnsureFonts();
+        HFONT f = g_fontUi;
+        Mk(h, L"BUTTON", L"左手", BS_AUTORADIOBUTTON | WS_GROUP, S(20), S(14), S(84), S(22), IDC_PW_L, f);
+        Mk(h, L"BUTTON", L"右手", BS_AUTORADIOBUTTON, S(112), S(14), S(84), S(22), IDC_PW_R, f);
         SendMessageW(GetDlgItem(h, IDC_PW_R), BM_SETCHECK, BST_CHECKED, 0);
         const wchar_t* nm[3] = { L"俯仰 X", L"偏航 Y", L"滚转 Z" };
         for (int i = 0; i < 3; i++) {
-            int y = 50 + i * 34;
-            Mk(h, L"STATIC", nm[i], SS_LEFT, 20, y + 6, 62, 20, 0, f);
+            int y = S(50 + i * 34);
+            Mk(h, L"STATIC", nm[i], SS_LEFT, S(20), y + S(6), S(62), S(20), 0, f);
             g_pwSlider[i] = Mk(h, L"msctls_trackbar32", L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP,
-                               86, y, 230, 26, IDC_PW_SX + i, NULL);
+                               S(86), y, S(230), S(26), IDC_PW_SX + i, NULL);
             SendMessageW(g_pwSlider[i], TBM_SETRANGE, TRUE, (LPARAM)MAKELONG(-kPoseMaxHalfDeg, kPoseMaxHalfDeg));
             SendMessageW(g_pwSlider[i], TBM_SETTICFREQ, 20, 0);
             SendMessageW(g_pwSlider[i], TBM_SETPOS, TRUE, 0);
-            g_pwVal[i] = Mk(h, L"STATIC", L"+0.0°", SS_LEFT, 322, y + 6, 110, 20, IDC_PW_LBX + i, f);
+            g_pwVal[i] = Mk(h, L"STATIC", L"+0.0°", SS_LEFT, S(322), y + S(6), S(110), S(20), IDC_PW_LBX + i, f);
         }
-        Mk(h, L"STATIC", L"左右手各存一套；改完需重启 SteamVR（下方可勾自动）。", SS_LEFT, 20, 156, 420, 20, 0, f);
-        Mk(h, L"BUTTON", L"应用偏移", BS_PUSHBUTTON, 20, 182, 116, 28, IDC_PW_APPLY, f);
-        Mk(h, L"BUTTON", L"全部归零", BS_PUSHBUTTON, 146, 182, 104, 28, IDC_PW_ZERO, f);
-        Mk(h, L"BUTTON", L"关闭",    BS_PUSHBUTTON, 352, 182, 92, 28, IDC_PW_CLOSE, f);
-        Mk(h, L"BUTTON", L"应用后自动重启 SteamVR", BS_AUTOCHECKBOX, 20, 218, 268, 22, IDC_PW_RSTVR, f);
+        Mk(h, L"STATIC", L"左右手各存一套；改完需重启 SteamVR（下方可勾自动）。", SS_LEFT, S(20), S(156), S(420), S(20), 0, f);
+        Mk(h, L"BUTTON", L"应用偏移", BS_PUSHBUTTON, S(20), S(182), S(116), S(28), IDC_PW_APPLY, f);
+        Mk(h, L"BUTTON", L"全部归零", BS_PUSHBUTTON, S(146), S(182), S(104), S(28), IDC_PW_ZERO, f);
+        Mk(h, L"BUTTON", L"关闭",    BS_PUSHBUTTON, S(352), S(182), S(92), S(28), IDC_PW_CLOSE, f);
+        Mk(h, L"BUTTON", L"应用后自动重启 SteamVR", BS_AUTOCHECKBOX, S(20), S(218), S(268), S(22), IDC_PW_RSTVR, f);
         SendMessageW(GetDlgItem(h, IDC_PW_RSTVR), BM_SETCHECK, BST_CHECKED, 0);
-        g_pwMsg = Mk(h, L"STATIC", L"就绪（先选左手/右手，再拖滑条）", SS_LEFT, 20, 246, 424, 44, IDC_PW_MSG, f);
+        g_pwMsg = Mk(h, L"STATIC", L"就绪（先选左手/右手，再拖滑条）", SS_LEFT, S(20), S(246), S(424), S(44), IDC_PW_MSG, f);
         UiApplyModernControls(h, g_dark);
         PwLoad(h);
         return 0;
@@ -258,15 +257,15 @@ static void OpenPoseWindow(HWND owner) {
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
         wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"HwVRGlassLitePoseWnd";
+        wc.lpszClassName = L"XGlassDesktopPoseWnd";
         RegisterClassExW(&wc);
         reg = true;
     }
-    HWND exist = FindWindowW(L"HwVRGlassLitePoseWnd", NULL);
+    HWND exist = FindWindowW(L"XGlassDesktopPoseWnd", NULL);
     if (exist) { SetForegroundWindow(exist); return; }
-    HWND h = CreateWindowExW(0, L"HwVRGlassLitePoseWnd", L"手柄姿态微调（旋转）",
+    HWND h = CreateWindowExW(0, L"XGlassDesktopPoseWnd", L"手柄姿态微调（旋转）",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 470, 350,
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(470), S(350),
                              owner, NULL, GetModuleHandleW(NULL), NULL);
-    if (h) { ShowWindow(h, SW_SHOW); UpdateWindow(h); }
+    if (h) { CenterWindow(h); ShowWindow(h, SW_SHOW); UpdateWindow(h); }
 }

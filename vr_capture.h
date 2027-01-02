@@ -486,7 +486,9 @@ static bool IsOpenXrCandidateWindow(HWND hwnd, DWORD selfPid, int& outScore) {
     // 排除本机 OpenXR 控制面板自身，优先游戏/渲染预览窗口
     std::wstring lowTitle;
     for (wchar_t c : std::wstring(title)) lowTitle += (wchar_t)towlower(c);
-    if (lowTitle.find(L"hwvrglasslite") != std::wstring::npos) return false;
+    if (lowTitle.find(L"xglassdesktop") != std::wstring::npos ||
+        lowTitle.find(L"hwvrglasslite") != std::wstring::npos ||
+        lowTitle.find(L"hwlite") != std::wstring::npos) return false;
 
     int score = (w * h) / 10000;
     if (hwnd == GetForegroundWindow()) score += 500;
@@ -945,15 +947,111 @@ static bool ReadDeskShmFrame(DeskRecShm* shm, uint32_t expectW, uint32_t expectH
     size_t bytes = (size_t)expectW * (size_t)expectH * 4;
     if (bytes > kDeskRecMaxBytes) return false;
     if (out.size() != bytes) out.resize(bytes);
-    for (int retry = 0; retry < 3; retry++) {
+    for (int retry = 0; retry < 8; retry++) {
         LONG s1 = InterlockedCompareExchange(&shm->seq, 0, 0);
-        if (s1 & 1) { Sleep(0); continue; }
+        if (s1 & 1) { SwitchToThread(); continue; }
         memcpy(out.data(), shm->bgra, bytes);
         LONG s2 = InterlockedCompareExchange(&shm->seq, 0, 0);
         if (s1 == s2) return true;
+        SwitchToThread();
     }
     return false;
 }
+
+// 异步管道写入环形队列：解耦抓帧节拍与 ffmpeg 编码关键帧阻塞，消除录屏周期性卡顿
+struct AsyncPipeWriter {
+    static constexpr int kSlots = 4;
+    HANDLE hPipe = NULL;
+    HANDLE hThread = NULL;
+    HANDLE hEvData = NULL;
+    HANDLE hEvSpace = NULL;
+    CRITICAL_SECTION cs{};
+    bool csInit = false;
+    std::vector<uint8_t> ring[kSlots];
+    int head = 0, tail = 0, count = 0;
+    volatile LONG stop = 0;
+    volatile LONG failed = 0;
+
+    static DWORD WINAPI WriterProc(LPVOID lp) {
+        AsyncPipeWriter* self = (AsyncPipeWriter*)lp;
+        std::vector<uint8_t> cur;
+        for (;;) {
+            WaitForSingleObject(self->hEvData, 50);
+            for (;;) {
+                EnterCriticalSection(&self->cs);
+                if (self->count == 0) {
+                    bool doStop = (InterlockedCompareExchange(&self->stop, 0, 0) != 0);
+                    LeaveCriticalSection(&self->cs);
+                    if (doStop) return 0;
+                    break;
+                }
+                cur.swap(self->ring[self->head]);
+                self->head = (self->head + 1) % kSlots;
+                self->count--;
+                LeaveCriticalSection(&self->cs);
+                SetEvent(self->hEvSpace);
+
+                const uint8_t* p = cur.data();
+                size_t rem = cur.size();
+                while (rem > 0) {
+                    DWORD wr = 0;
+                    DWORD chunk = (rem > 2097152) ? 2097152 : (DWORD)rem;
+                    if (!WriteFile(self->hPipe, p, chunk, &wr, NULL) || wr == 0) {
+                        InterlockedExchange(&self->failed, 1);
+                        return 0;
+                    }
+                    p += wr;
+                    rem -= wr;
+                }
+            }
+        }
+    }
+
+    bool Start(HANDLE pipe, size_t frameBytes) {
+        hPipe = pipe;
+        InitializeCriticalSection(&cs);
+        csInit = true;
+        for (int i = 0; i < kSlots; i++) ring[i].resize(frameBytes);
+        hEvData  = CreateEventW(NULL, FALSE, FALSE, NULL);
+        hEvSpace = CreateEventW(NULL, FALSE, FALSE, NULL);
+        stop = 0; failed = 0; head = tail = count = 0;
+        hThread = CreateThread(NULL, 0, WriterProc, this, 0, NULL);
+        return hThread != NULL;
+    }
+
+    bool Enqueue(const std::vector<uint8_t>& frame) {
+        if (InterlockedCompareExchange(&failed, 0, 0) != 0) return false;
+        EnterCriticalSection(&cs);
+        if (count >= kSlots) {
+            // 编码端瞬时背压：覆盖最新槽位，绝不阻塞抓帧主循环
+            int lastIdx = (tail + kSlots - 1) % kSlots;
+            if (ring[lastIdx].size() != frame.size()) ring[lastIdx].resize(frame.size());
+            memcpy(ring[lastIdx].data(), frame.data(), frame.size());
+            LeaveCriticalSection(&cs);
+            return true;
+        }
+        if (ring[tail].size() != frame.size()) ring[tail].resize(frame.size());
+        memcpy(ring[tail].data(), frame.data(), frame.size());
+        tail = (tail + 1) % kSlots;
+        count++;
+        LeaveCriticalSection(&cs);
+        SetEvent(hEvData);
+        return true;
+    }
+
+    void Stop() {
+        InterlockedExchange(&stop, 1);
+        if (hEvData) SetEvent(hEvData);
+        if (hThread) {
+            WaitForSingleObject(hThread, 3000);
+            CloseHandle(hThread);
+            hThread = NULL;
+        }
+        if (hEvData)  { CloseHandle(hEvData);  hEvData  = NULL; }
+        if (hEvSpace) { CloseHandle(hEvSpace); hEvSpace = NULL; }
+        if (csInit)   { DeleteCriticalSection(&cs); csInit = false; }
+    }
+};
 
 static DWORD WINAPI RecThreadProc(LPVOID lp) {
     RecThreadParam* param = (RecThreadParam*)lp;
@@ -999,7 +1097,7 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
 
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
     HANDLE hRead = NULL, hWrite = NULL;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 8 * 1024 * 1024)) {
+    if (!CreatePipe(&hRead, &hWrite, &sa, 32 * 1024 * 1024)) {
         EnterCriticalSection(&g_cs); g_lastErr = L"创建录屏管道失败"; LeaveCriticalSection(&g_cs);
         if (shm) { InterlockedExchange(&shm->active, 0); UnmapViewOfFile(shm); }
         if (shmMap) CloseHandle(shmMap);
@@ -1015,16 +1113,16 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     wchar_t cmd[1600];
     if (useAudio) {
         swprintf(cmd, 1600,
-                 L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
-                 L"-f s16le -ar 48000 -ac 2 -i \"%ls\" "
-                 L"-map 0:v:0 -map 1:a:0 -c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p "
+                 L"\"%ls\" -y -loglevel error -thread_queue_size 64 -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                 L"-thread_queue_size 64 -f s16le -ar 48000 -ac 2 -i \"%ls\" "
+                 L"-map 0:v:0 -map 1:a:0 -c:v libx264 -preset ultrafast -tune zerolatency -threads 0 -bf 0 -g %d -crf %d -pix_fmt yuv420p "
                  L"-c:a aac -b:a 192k -shortest \"%ls\"",
-                 ff.c_str(), recW, recH, fps, audioRec.pipeName.c_str(), crf, outMp4.c_str());
+                 ff.c_str(), recW, recH, fps, audioRec.pipeName.c_str(), fps * 2, crf, outMp4.c_str());
     } else {
         swprintf(cmd, 1600,
-                 L"\"%ls\" -y -loglevel error -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
-                 L"-c:v libx264 -preset ultrafast -tune zerolatency -crf %d -pix_fmt yuv420p \"%ls\"",
-                 ff.c_str(), recW, recH, fps, crf, outMp4.c_str());
+                 L"\"%ls\" -y -loglevel error -thread_queue_size 64 -f rawvideo -pix_fmt bgra -s %ux%u -r %d -i - "
+                 L"-c:v libx264 -preset ultrafast -tune zerolatency -threads 0 -bf 0 -g %d -crf %d -pix_fmt yuv420p \"%ls\"",
+                 ff.c_str(), recW, recH, fps, fps * 2, crf, outMp4.c_str());
     }
 
     STARTUPINFOW si{}; si.cb = sizeof(si);
@@ -1065,6 +1163,17 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&tNext);
     LONGLONG step = freq.QuadPart / fps;
+
+    // 启用 1ms 高精度多媒体定时器 + 独立异步管道写入线程，彻底消除 15.6ms Sleep 抖动与编码阻塞卡顿
+    typedef UINT (WINAPI *PFN_TimePeriod)(UINT);
+    HMODULE hWinmm = LoadLibraryW(L"winmm.dll");
+    PFN_TimePeriod pBeginPeriod = hWinmm ? (PFN_TimePeriod)GetProcAddress(hWinmm, "timeBeginPeriod") : NULL;
+    PFN_TimePeriod pEndPeriod   = hWinmm ? (PFN_TimePeriod)GetProcAddress(hWinmm, "timeEndPeriod")   : NULL;
+    if (pBeginPeriod) pBeginPeriod(1);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+    AsyncPipeWriter pipeWriter;
+    pipeWriter.Start(hWrite, lastGood.size());
 
     while (!InterlockedCompareExchange(&g_stopReq, 0, 0)) {
         bool got = false;
@@ -1128,24 +1237,28 @@ static DWORD WINAPI RecThreadProc(LPVOID lp) {
             lastGood.swap(frame);
         }
 
-        const uint8_t* p = lastGood.data();
-        size_t rem = lastGood.size();
-        bool writeOk = true;
-        while (rem > 0) {
-            DWORD wr = 0;
-            DWORD chunk = (rem > 1048576) ? 1048576 : (DWORD)rem;
-            if (!WriteFile(hWrite, p, chunk, &wr, NULL) || wr == 0) { writeOk = false; break; }
-            p += wr; rem -= wr;
-        }
-        if (!writeOk) break;
+        if (!pipeWriter.Enqueue(lastGood)) break;
 
         tNext.QuadPart += step;
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         double waitMs = (double)(tNext.QuadPart - now.QuadPart) * 1000.0 / (double)freq.QuadPart;
-        if (waitMs > 1.0) Sleep((DWORD)waitMs);
-        else if (waitMs < -200.0) tNext = now;
+        if (waitMs > 2.2) {
+            Sleep((DWORD)(waitMs - 1.5));
+        }
+        for (;;) {
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart >= tNext.QuadPart) break;
+            if ((double)(tNext.QuadPart - now.QuadPart) * 1000.0 / (double)freq.QuadPart > 1.5) Sleep(1);
+            else SwitchToThread();
+        }
+        if ((double)(now.QuadPart - tNext.QuadPart) * 1000.0 / (double)freq.QuadPart > 100.0) {
+            tNext = now;
+        }
     }
 
+    pipeWriter.Stop();
+    if (pEndPeriod) pEndPeriod(1);
+    if (hWinmm) FreeLibrary(hWinmm);
     if (shm) { InterlockedExchange(&shm->active, 0); UnmapViewOfFile(shm); }
     if (shmMap) CloseHandle(shmMap);
     CloseHandle(hWrite);
